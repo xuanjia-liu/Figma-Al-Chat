@@ -1,7 +1,17 @@
-# Node
-*.log
-*.log.*
+# Dependencies and build leftovers
 node_modules
-.DS_Store
 out/
 dist/
+*.tgz
+
+# Logs
+*.log
+*.log.*
+
+# Local tool output
+.playwright-cli/
+output/
+.claude/
+
+# macOS
+.DS_Store

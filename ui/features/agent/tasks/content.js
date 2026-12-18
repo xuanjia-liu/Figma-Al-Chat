@@ -316,6 +316,7 @@ export const smartTextTasks = [
           requiredContext: ContextMode.TEXT_ONLY,
           help: 'Converts selected text into vertical columns. Height and Column text count stay linked. Turn on Vertical columns to control by column count instead, which disables Height and Column text count.',
           fields: [
+            { key: 'verticalTextPreview', type: 'verticalTextPreview', label: 'Preview' },
             {
               key: 'columnTextCount',
               type: 'number',
@@ -352,6 +353,19 @@ export const smartTextTasks = [
               step: 1,
               numberWithSlider: true,
               disabledWhen: { field: 'useVerticalColumns', equals: false }
+            },
+            {
+              key: 'fontSizePx',
+              type: 'number',
+              label: 'Text size (px)',
+              default: '',
+              min: 1,
+              max: 200,
+              inputMax: 2000,
+              step: 0.01,
+              sliderStep: 1,
+              numberWithSlider: true,
+              hint: 'Font size of the vertical text. Line height follows it.'
             },
             {
               key: 'lineHeightPx',

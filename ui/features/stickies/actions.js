@@ -39,9 +39,6 @@ ${stickyList}`;
     await sendMessage();
   }
 
-  function handleListAllStickies() {
-    // Intentionally empty: opening the drawer handles this action.
-  }
 
   async function handleSummarizeSelectedStickies(getFilteredStickiesForSummarize) {
     return summarizeStickiesFromDrawer(getFilteredStickiesForSummarize, { selectedOnly: true });
@@ -80,7 +77,6 @@ Respond in the same language as the majority of the sticky notes.`;
 
   return {
     summarizeStickiesFromDrawer,
-    handleListAllStickies,
     handleSummarizeSelectedStickies,
     handleStickiesAskSummary,
   };

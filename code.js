@@ -13,6 +13,8 @@ var __rest = (this && this.__rest) || function (s, e) {
     return t;
 };
 // Settings keys
+/** Left over from the removed Anthropic provider. Deleted on load so no orphaned key stays in storage. */
+const RETIRED_STORAGE_KEYS = ['figma-anthropic-api-key', 'figma-anthropic-model'];
 const SETTINGS_KEYS = {
     PROVIDER: 'figma-ai-provider',
     AI_OFF_MODE: 'figma-ai-off-mode',
@@ -26,8 +28,6 @@ const SETTINGS_KEYS = {
     OLLAMA_API_KEY: 'figma-ollama-api-key',
     /** When true, Ollama appears in assistant model menu without an API key; Gemma 4 26B is listed. */
     OLLAMA_SHOW_LOCAL_MODELS_IN_ASSISTANT_MENU: 'figma-ollama-show-local-assistant-menu',
-    ANTHROPIC_API_KEY: 'figma-anthropic-api-key',
-    ANTHROPIC_MODEL: 'figma-anthropic-model',
     CSS_FORMAT: 'figma-css-format',
     // Selection size limit
     SELECTION_SIZE_LIMIT: 'figma-selection-size-limit',
@@ -449,6 +449,795 @@ function getInferredVerticalTextTarget(node) {
         lineHeightPx,
     };
 }
+/** Which text node a selected layer stands for, and whether it is an existing vertical-text layout. */
+function resolveVerticalTextSelectionTarget(node) {
+    // The canvas preview looks like vertical text but is temporary; it is never a target.
+    if (isInsideVerticalTextCanvasPreview(node))
+        return null;
+    let textNode = null;
+    let wrapperNode = null;
+    let isRerun = false;
+    let inferredTarget = null;
+    if (node.type === 'FRAME' && node.getPluginData('fgVerticalText') === 'true') {
+        // Could be the outer wrapper or a column frame
+        if (node.getPluginData('fgVerticalTextColFrame') === 'true') {
+            // Column frame selected — find its text child and the outer wrapper
+            const tn = node.children.find(c => c.type === 'TEXT');
+            if (tn)
+                textNode = tn;
+            const outer = node.parent;
+            if (outer && outer.type === 'FRAME' && outer.getPluginData('fgVerticalText') === 'true') {
+                wrapperNode = outer;
+            }
+            isRerun = true;
+        }
+        else {
+            // Outer wrapper selected — find the original text node inside column frames
+            wrapperNode = node;
+            for (const child of wrapperNode.children) {
+                if (child.type === 'FRAME' && child.getPluginData('fgVerticalTextColFrame') === 'true') {
+                    const tn = child.children.find(c => c.type === 'TEXT' && c.getPluginData('fgVerticalText') === 'true' && c.getPluginData('fgVerticalTextExtra') !== 'true');
+                    if (tn) {
+                        textNode = tn;
+                        break;
+                    }
+                }
+                // Backward compat: direct text child
+                if (child.type === 'TEXT' && child.getPluginData('fgVerticalText') === 'true') {
+                    textNode = child;
+                    break;
+                }
+            }
+            isRerun = true;
+        }
+    }
+    else if (node.type === 'TEXT' && node.getPluginData('fgVerticalText') === 'true') {
+        textNode = node;
+        isRerun = true;
+        // Walk up: parent could be column frame → outer wrapper
+        let p = node.parent;
+        if (p && p.type === 'FRAME' && p.getPluginData('fgVerticalTextColFrame') === 'true') {
+            p = p.parent;
+        }
+        if (p && p.type === 'FRAME' && p.getPluginData('fgVerticalText') === 'true') {
+            wrapperNode = p;
+        }
+    }
+    else if (node.type === 'TEXT') {
+        textNode = node;
+    }
+    else {
+        inferredTarget = getInferredVerticalTextTarget(node);
+        if (inferredTarget) {
+            textNode = inferredTarget.textNode;
+            wrapperNode = inferredTarget.wrapperNode;
+            isRerun = true;
+        }
+    }
+    if (!textNode)
+        return null;
+    return { textNode, wrapperNode, isRerun, inferredTarget };
+}
+function parseVerticalTextRequest(msg) {
+    const rawLh = msg.lineHeightPx;
+    let lineHeightPx = 0;
+    if (typeof rawLh === 'number' && Number.isFinite(rawLh) && rawLh > 0) {
+        lineHeightPx = rawLh;
+    }
+    else if (rawLh != null && String(rawLh).trim() !== '') {
+        const p = parseFloat(String(rawLh));
+        if (Number.isFinite(p) && p > 0)
+            lineHeightPx = p;
+    }
+    return {
+        heightPx: typeof msg.heightPx === 'number' ? msg.heightPx : 0,
+        columnTextCount: typeof msg.columnTextCount === 'number' ? msg.columnTextCount : 0,
+        useVerticalColumns: msg.useVerticalColumns === true,
+        verticalColumns: typeof msg.verticalColumns === 'number' ? msg.verticalColumns : 0,
+        lineHeightPx,
+        keepManualLineBreaks: msg.keepManualLineBreaks !== false,
+        keepCurrentFontStyle: msg.keepCurrentFontStyle === true,
+        unicodeVerticalPunctuation: msg.unicodeVerticalPunctuation === true,
+        fontSizePx: typeof msg.fontSizePx === 'number' && Number.isFinite(msg.fontSizePx) && msg.fontSizePx > 0 ? msg.fontSizePx : 0,
+    };
+}
+/** The text to lay out: the stored original on a rerun, else the layer's own characters. */
+function getVerticalTextSourceText(target, req) {
+    const { textNode, wrapperNode, isRerun, inferredTarget } = target;
+    let sourceText;
+    if (isRerun) {
+        const stored = textNode.getPluginData('fgVerticalTextOriginalContent')
+            || (wrapperNode ? wrapperNode.getPluginData('fgVerticalTextOriginalContent') : '');
+        sourceText = stored || (inferredTarget === null || inferredTarget === void 0 ? void 0 : inferredTarget.sourceText) || textNode.characters;
+    }
+    else {
+        sourceText = textNode.characters;
+    }
+    if (req.unicodeVerticalPunctuation) {
+        sourceText = applyUnicodeVerticalPresentationForms(sourceText);
+    }
+    return sourceText;
+}
+function getVerticalTextBaseFontName(textNode) {
+    return typeof textNode.fontName !== 'symbol' ? textNode.fontName : { family: 'Inter', style: 'Regular' };
+}
+function getVerticalTextBaseFontSize(textNode) {
+    return typeof textNode.fontSize === 'number' ? textNode.fontSize : 16;
+}
+/** Width the original horizontal layout wraps at; Infinity when it does not wrap (auto width, or a rerun). */
+function getVerticalTextWrapWidth(textNode, isRerun) {
+    if (isRerun)
+        return Infinity;
+    const autoResizeMode = textNode.textAutoResize || 'NONE';
+    return autoResizeMode === 'HEIGHT' || autoResizeMode === 'NONE' ? textNode.width : Infinity;
+}
+/**
+ * Side padding of each column frame, from the horizontal line metrics (only before the first conversion).
+ * A new text size scales it, so column spacing stays in proportion to the glyphs.
+ */
+function getVerticalTextColumnPadding(textNode, isRerun, targetFontSize = 0) {
+    const baseFontSize = getVerticalTextBaseFontSize(textNode);
+    let originalLineHeight = baseFontSize * 1.2;
+    if (!isRerun) {
+        if (typeof textNode.lineHeight !== 'symbol' && textNode.lineHeight.unit === 'PIXELS') {
+            originalLineHeight = textNode.lineHeight.value;
+        }
+        else if (typeof textNode.lineHeight !== 'symbol' && textNode.lineHeight.unit === 'PERCENT') {
+            originalLineHeight = baseFontSize * (textNode.lineHeight.value / 100);
+        }
+    }
+    if (targetFontSize > 0 && baseFontSize > 0) {
+        originalLineHeight *= targetFontSize / baseFontSize;
+    }
+    return Math.round(originalLineHeight / 2);
+}
+/**
+ * Split the source into the rows the horizontal layout shows: manual line breaks, plus soft wraps at
+ * `maxLineWidth` measured with a hidden text node. Long text skips the measuring.
+ * The caller loads `fontName` first.
+ */
+function splitVerticalTextSourceLines(textNode, sourceText, maxLineWidth, fontName, fontSize) {
+    const normalized = sourceText.replace(/\r/g, '');
+    if (maxLineWidth === Infinity || sourceText.length > VERTICAL_TEXT_WRAP_SIMULATION_MAX_LENGTH) {
+        const parts = normalized.split('\n');
+        return parts.length > 0 ? parts : [''];
+    }
+    const measurementNode = figma.createText();
+    measurementNode.visible = false;
+    measurementNode.fontName = fontName;
+    measurementNode.fontSize = fontSize;
+    if (typeof textNode.letterSpacing !== 'symbol') {
+        measurementNode.letterSpacing = textNode.letterSpacing;
+    }
+    try {
+        figma.currentPage.appendChild(measurementNode);
+        const measureWidth = (text) => {
+            measurementNode.characters = text || '';
+            return measurementNode.width;
+        };
+        const wrapTolerance = 0.5;
+        const lineTexts = [];
+        let lastLineLength = 8;
+        for (const para of normalized.split('\n')) {
+            const chars = [...para];
+            const fits = (from, to) => measureWidth(chars.slice(from, to).join('')) <= maxLineWidth + wrapTolerance;
+            if (chars.length === 0)
+                lineTexts.push('');
+            for (let start = 0; start < chars.length;) {
+                // Every measurement edits the document, so search for the break instead of trying each character.
+                let fitting = start + 1;
+                let tooLong = chars.length + 1;
+                let probe = Math.min(chars.length, start + lastLineLength + 1);
+                while (tooLong - fitting > 1) {
+                    if (fits(start, probe))
+                        fitting = probe;
+                    else
+                        tooLong = probe;
+                    probe = tooLong > chars.length && fitting < chars.length
+                        ? Math.min(chars.length, start + (fitting - start) * 2)
+                        : Math.floor((fitting + tooLong) / 2);
+                }
+                lineTexts.push(chars.slice(start, fitting).join(''));
+                lastLineLength = fitting - start;
+                start = fitting;
+            }
+        }
+        return lineTexts.length > 0 ? lineTexts : [''];
+    }
+    finally {
+        if (!measurementNode.removed)
+            measurementNode.remove();
+    }
+}
+/** A fixed pixel line height follows the font size, so lines don't overlap or drift apart. */
+function scaleLineHeightPx(lineHeightPx, fromFontSize, toFontSize) {
+    return fromFontSize > 0 ? Math.round(lineHeightPx * (toFontSize / fromFontSize) * 100) / 100 : lineHeightPx;
+}
+/** Pure layout math: how the source splits into columns for the drawer settings. Creates no nodes. */
+function computeVerticalTextLayout(sourceText, lineTexts, req, baseFontSize, baseLineHeight, 
+/** Size the text has now, which a fixed pixel line height was set for. */
+sourceFontSize) {
+    const normalizedSourceText = sourceText.replace(/\r/g, '');
+    const totalCharCount = countCodePoints(normalizedSourceText.replace(/\n/g, ''));
+    const sourceRowCount = lineTexts.length;
+    const sourceRowLengths = lineTexts.map(line => countCodePoints(line || ''));
+    const sourceMaxRowLength = sourceRowLengths.length > 0 ? Math.max(...sourceRowLengths, 1) : 1;
+    // --- Resolve effective line height: explicit UI px, else font-size default (not Figma/stored leading) ---
+    const currentLineHeightPx = baseLineHeight
+        ? (baseLineHeight.unit === 'PIXELS'
+            ? scaleLineHeightPx(baseLineHeight.value, sourceFontSize, baseFontSize)
+            : baseLineHeight.unit === 'PERCENT'
+                ? Math.round(baseFontSize * (baseLineHeight.value / 100) * 100) / 100
+                : 0)
+        : 0;
+    const effectiveLineHeight = req.keepCurrentFontStyle && currentLineHeightPx > 0
+        ? currentLineHeightPx
+        : (req.lineHeightPx > 0
+            ? req.lineHeightPx
+            : Math.round(baseFontSize * VERTICAL_TEXT_DEFAULT_LINE_HEIGHT_FACTOR * 100) / 100);
+    let effectiveColumnTextCount = 0;
+    let effectiveVerticalColumns = 0;
+    if (req.useVerticalColumns) {
+        effectiveVerticalColumns = req.verticalColumns > 0 ? req.verticalColumns : Math.max(1, sourceRowCount);
+        if (totalCharCount > 0) {
+            effectiveColumnTextCount = Math.max(1, Math.ceil(totalCharCount / effectiveVerticalColumns));
+        }
+        else {
+            effectiveColumnTextCount = Math.max(1, sourceMaxRowLength);
+        }
+    }
+    else {
+        effectiveColumnTextCount = req.columnTextCount > 0
+            ? req.columnTextCount
+            : (req.heightPx > 0 && effectiveLineHeight > 0
+                ? Math.max(1, Math.ceil(req.heightPx / effectiveLineHeight))
+                : Math.max(1, sourceMaxRowLength));
+        if (req.verticalColumns > 0) {
+            effectiveVerticalColumns = req.verticalColumns;
+        }
+        else if (totalCharCount > 0) {
+            effectiveVerticalColumns = Math.max(1, Math.ceil(totalCharCount / effectiveColumnTextCount));
+        }
+        else {
+            effectiveVerticalColumns = Math.max(1, sourceRowCount);
+        }
+    }
+    if (totalCharCount > 0 && effectiveColumnTextCount > 0) {
+        const neededColumns = Math.ceil(totalCharCount / effectiveColumnTextCount);
+        effectiveVerticalColumns = Math.max(effectiveVerticalColumns, neededColumns);
+    }
+    if (effectiveVerticalColumns > VERTICAL_TEXT_MAX_COLUMNS) {
+        effectiveVerticalColumns = VERTICAL_TEXT_MAX_COLUMNS;
+        if (totalCharCount > 0) {
+            effectiveColumnTextCount = Math.max(effectiveColumnTextCount, Math.ceil(totalCharCount / VERTICAL_TEXT_MAX_COLUMNS));
+        }
+    }
+    const effectiveHeight = effectiveColumnTextCount * effectiveLineHeight;
+    const splitTextIntoColumns = (text, maxCharsPerColumn, verticalColumns) => {
+        const normalizedText = (text || '').replace(/\r/g, '');
+        const manualSegments = normalizedText
+            .split('\n')
+            .map(segment => segment || '');
+        if (manualSegments.length === verticalColumns && manualSegments.every(segment => countCodePoints(segment) <= maxCharsPerColumn)) {
+            return manualSegments;
+        }
+        const flat = normalizedText.replace(/\n/g, '');
+        const charChunks = [];
+        let charCursor = 0;
+        for (let c = 0; c < verticalColumns; c++) {
+            const remainingChars = totalCharCount - charCursor;
+            if (remainingChars <= 0) {
+                charChunks.push('');
+                continue;
+            }
+            const chunkSize = Math.min(maxCharsPerColumn, remainingChars);
+            charChunks.push(sliceCodePoints(flat, charCursor, chunkSize));
+            charCursor += chunkSize;
+        }
+        return charChunks;
+    };
+    // --- Build columns from source rows ---
+    const useExplicitDrawerLimits = req.useVerticalColumns || req.columnTextCount > 0 || req.heightPx > 0 || req.verticalColumns > 0;
+    const useFlatteningColumnSplit = useExplicitDrawerLimits && !req.keepManualLineBreaks;
+    const useManualBreakWithExplicitLimits = useExplicitDrawerLimits && req.keepManualLineBreaks;
+    let columns = [];
+    if (useFlatteningColumnSplit) {
+        columns = splitTextIntoColumns(sourceText, effectiveColumnTextCount, effectiveVerticalColumns);
+    }
+    else if (useManualBreakWithExplicitLimits) {
+        columns = buildVerticalColumnsRespectingManualLineBreaks(normalizedSourceText, effectiveColumnTextCount, effectiveVerticalColumns);
+        if (columns.length > VERTICAL_TEXT_MAX_COLUMNS) {
+            const overflow = columns.slice(VERTICAL_TEXT_MAX_COLUMNS - 1).join('');
+            columns = columns.slice(0, VERTICAL_TEXT_MAX_COLUMNS - 1);
+            columns.push(overflow);
+        }
+        effectiveVerticalColumns = columns.length;
+    }
+    else {
+        let rowLoopColumnCount = effectiveVerticalColumns;
+        if (req.keepManualLineBreaks && sourceRowCount > rowLoopColumnCount) {
+            rowLoopColumnCount = Math.min(Math.max(rowLoopColumnCount, sourceRowCount), VERTICAL_TEXT_MAX_COLUMNS);
+        }
+        for (let c = 0; c < rowLoopColumnCount; c++) {
+            if (c < sourceRowCount) {
+                if (c === rowLoopColumnCount - 1 && rowLoopColumnCount < sourceRowCount) {
+                    columns.push(lineTexts.slice(c).join(''));
+                }
+                else {
+                    columns.push(lineTexts[c] || '');
+                }
+            }
+            else {
+                columns.push('');
+            }
+        }
+        effectiveVerticalColumns = rowLoopColumnCount;
+    }
+    return {
+        columns,
+        sourceRowCount,
+        effectiveLineHeight,
+        effectiveColumnTextCount,
+        effectiveVerticalColumns,
+        effectiveHeight,
+    };
+}
+/**
+ * Preview-only cache of measured source rows. Measuring writes to a hidden text node, so the
+ * drawer measures once per layer/text/width and reuses it while sliders move.
+ */
+const verticalTextPreviewLineCache = new Map();
+// Must hold every layer of one canvas preview (VERTICAL_TEXT_CANVAS_PREVIEW_MAX_TARGETS), or sliders re-measure.
+const VERTICAL_TEXT_PREVIEW_LINE_CACHE_MAX = 40;
+function applyVerticalTextColumnStyle(tn, content, style) {
+    tn.textAutoResize = 'HEIGHT';
+    tn.characters = content;
+    if (style.fontSizePx > 0) {
+        const { fontSize, lineHeight } = tn;
+        tn.fontSize = style.fontSizePx;
+        if (style.keepCurrentFontStyle && typeof fontSize === 'number' && lineHeight !== figma.mixed && lineHeight.unit === 'PIXELS') {
+            tn.lineHeight = { unit: 'PIXELS', value: scaleLineHeightPx(lineHeight.value, fontSize, style.fontSizePx) };
+        }
+    }
+    if (!style.keepCurrentFontStyle) {
+        tn.textAlignHorizontal = 'CENTER';
+        tn.lineHeight = { value: style.lineHeightPx, unit: 'PIXELS' };
+        // Newlines separate glyphs; paragraph spacing would stack on every line and swamp line height.
+        tn.paragraphSpacing = 0;
+    }
+    tn.resize(0.01, tn.height);
+}
+function wrapVerticalTextColumn(tn, colIndex, colPadding) {
+    const colFrame = figma.createFrame();
+    colFrame.name = `縦書き Col ${colIndex + 1}`;
+    colFrame.layoutMode = 'HORIZONTAL';
+    colFrame.primaryAxisSizingMode = 'AUTO';
+    colFrame.counterAxisSizingMode = 'AUTO';
+    colFrame.paddingLeft = colPadding;
+    colFrame.paddingRight = colPadding;
+    colFrame.paddingTop = 0;
+    colFrame.paddingBottom = 0;
+    colFrame.itemSpacing = 0;
+    colFrame.fills = [];
+    colFrame.clipsContent = false;
+    colFrame.setPluginData('fgVerticalText', 'true');
+    colFrame.setPluginData('fgVerticalTextColFrame', 'true');
+    colFrame.appendChild(tn);
+    // The wrapper takes over an absolute position; inside the column the text has to flow.
+    if (tn.layoutPositioning === 'ABSOLUTE')
+        tn.layoutPositioning = 'AUTO';
+    return colFrame;
+}
+function createVerticalTextWrapperFrame() {
+    const wrapper = figma.createFrame();
+    wrapper.name = '縦書き Wrapper';
+    wrapper.layoutMode = 'HORIZONTAL';
+    wrapper.primaryAxisSizingMode = 'AUTO';
+    wrapper.counterAxisSizingMode = 'AUTO';
+    wrapper.paddingLeft = 0;
+    wrapper.paddingRight = 0;
+    wrapper.paddingTop = 0;
+    wrapper.paddingBottom = 0;
+    wrapper.itemSpacing = 0;
+    wrapper.fills = [];
+    wrapper.clipsContent = false;
+    return wrapper;
+}
+/**
+ * Create columns 2+ and insert each at the front, so Col 1 stays on the right (vertical CJK reading
+ * order). Empty columns are skipped.
+ */
+function insertVerticalTextExtraColumns(wrapper, verticalColumnTexts, style, source) {
+    for (let c = 1; c < verticalColumnTexts.length; c++) {
+        const colText = verticalColumnTexts[c];
+        if (!colText)
+            continue;
+        const colNode = source.styleTemplate ? source.styleTemplate.clone() : figma.createText();
+        colNode.visible = true;
+        if (!source.styleTemplate) {
+            colNode.fontName = source.fontName;
+            colNode.fontSize = source.fontSize;
+            colNode.fills = source.fills;
+            if (typeof source.letterSpacingFrom.letterSpacing !== 'symbol') {
+                colNode.letterSpacing = source.letterSpacingFrom.letterSpacing;
+            }
+        }
+        applyVerticalTextColumnStyle(colNode, colText, style);
+        colNode.setPluginData('fgVerticalText', 'true');
+        colNode.setPluginData('fgVerticalTextExtra', 'true');
+        wrapper.insertChild(0, wrapVerticalTextColumn(colNode, c, style.colPadding));
+    }
+}
+/** Source rows for previews, measured once per layer/text/width (measuring needs a hidden node per glyph). */
+async function getVerticalTextPreviewLines(textNode, sourceText, maxLineWidth, fontName, fontSize) {
+    const cacheKey = [
+        textNode.id,
+        maxLineWidth,
+        fontName.family,
+        fontName.style,
+        fontSize,
+        JSON.stringify(typeof textNode.letterSpacing !== 'symbol' ? textNode.letterSpacing : null),
+        sourceText,
+    ].join('\u0000');
+    const cached = verticalTextPreviewLineCache.get(cacheKey);
+    if (cached)
+        return { lineTexts: cached, approximate: false };
+    try {
+        if (maxLineWidth !== Infinity && sourceText.length <= VERTICAL_TEXT_WRAP_SIMULATION_MAX_LENGTH) {
+            await smartLoadFont(fontName);
+        }
+        const lineTexts = splitVerticalTextSourceLines(textNode, sourceText, maxLineWidth, fontName, fontSize);
+        verticalTextPreviewLineCache.set(cacheKey, lineTexts);
+        while (verticalTextPreviewLineCache.size > VERTICAL_TEXT_PREVIEW_LINE_CACHE_MAX) {
+            const oldest = verticalTextPreviewLineCache.keys().next().value;
+            if (oldest === undefined)
+                break;
+            verticalTextPreviewLineCache.delete(oldest);
+        }
+        return { lineTexts, approximate: false };
+    }
+    catch (measureError) {
+        // Font could not load for measuring soft wraps: fall back to manual line breaks only.
+        console.warn('vertical text preview: wrap measurement failed', measureError);
+        return { lineTexts: sourceText.replace(/\r/g, '').split('\n'), approximate: maxLineWidth !== Infinity };
+    }
+}
+// ── Vertical text: live preview on the canvas ("Show in Figma") ──────────────
+// The drawer can show the real result in place while settings change: the original layer (or the
+// existing wrapper, when adjusting) is hidden and a locked "縦書き Preview" frame, built with the same
+// helpers as Run, sits in its place. Turning the preview off, closing the drawer, Run, Reset to
+// horizontal and closing the plugin all put the original back. Plugin data marks both sides, so a
+// preview left behind by a crash is swept up the next time the plugin starts.
+const VERTICAL_TEXT_CANVAS_PREVIEW_KEY = 'fgVerticalTextCanvasPreview';
+const VERTICAL_TEXT_CANVAS_PREVIEW_HIDDEN_KEY = 'fgVerticalTextCanvasPreviewHidden';
+const VERTICAL_TEXT_CANVAS_PREVIEW_MAX_TARGETS = 20;
+let verticalTextCanvasPreview = null;
+/** Changes on every rebuild and clear, so a build that is still waiting for fonts knows to stop. */
+let verticalTextCanvasPreviewGeneration = 0;
+/**
+ * Marks previews with who made them: in a shared file, start-up cleanup must leave other people's alone.
+ * A random id kept on this computer, because the real user id would need an extra plugin permission.
+ */
+let verticalTextCanvasPreviewOwner = null;
+function getVerticalTextCanvasPreviewOwner() {
+    if (!verticalTextCanvasPreviewOwner) {
+        const storageKey = 'vertical-text-preview-owner';
+        verticalTextCanvasPreviewOwner = (async () => {
+            const stored = await figma.clientStorage.getAsync(storageKey);
+            if (typeof stored === 'string' && stored)
+                return stored;
+            const created = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+            await figma.clientStorage.setAsync(storageKey, created);
+            return created;
+        })();
+    }
+    return verticalTextCanvasPreviewOwner;
+}
+function isInsideVerticalTextCanvasPreview(node) {
+    let current = node;
+    while (current && current.type !== 'PAGE' && current.type !== 'DOCUMENT') {
+        if (current.getPluginData(VERTICAL_TEXT_CANVAS_PREVIEW_KEY))
+            return true;
+        current = current.parent;
+    }
+    return false;
+}
+function restoreVerticalTextCanvasPreviewHidden(node) {
+    try {
+        if (node.removed)
+            return;
+        node.visible = true;
+        node.setPluginData(VERTICAL_TEXT_CANVAS_PREVIEW_HIDDEN_KEY, '');
+    }
+    catch (e) {
+        console.warn('vertical text canvas preview: could not show layer again', e);
+    }
+}
+function removeVerticalTextCanvasPreviewNode(node) {
+    try {
+        if (!node.removed)
+            node.remove();
+    }
+    catch (e) {
+        console.warn('vertical text canvas preview: could not remove preview', e);
+    }
+}
+/** Remove the canvas preview and show the layers it hid. Synchronous, so it also runs on plugin close. */
+function clearVerticalTextCanvasPreview() {
+    verticalTextCanvasPreviewGeneration++;
+    const state = verticalTextCanvasPreview;
+    verticalTextCanvasPreview = null;
+    if (!state)
+        return;
+    for (const node of state.previewNodes)
+        removeVerticalTextCanvasPreviewNode(node);
+    for (const node of state.hiddenNodes)
+        restoreVerticalTextCanvasPreviewHidden(node);
+}
+/** Clean up a preview left on the current page by a plugin run that ended without closing normally. */
+async function sweepVerticalTextCanvasPreviewLeftovers() {
+    try {
+        const owner = await getVerticalTextCanvasPreviewOwner();
+        // A preview started while the id was loading is live, not left over.
+        if (verticalTextCanvasPreview)
+            return;
+        const page = figma.currentPage;
+        for (const node of page.findAllWithCriteria({ pluginData: { keys: [VERTICAL_TEXT_CANVAS_PREVIEW_KEY] } })) {
+            if (node.getPluginData(VERTICAL_TEXT_CANVAS_PREVIEW_KEY) !== owner)
+                continue;
+            removeVerticalTextCanvasPreviewNode(node);
+        }
+        for (const node of page.findAllWithCriteria({ pluginData: { keys: [VERTICAL_TEXT_CANVAS_PREVIEW_HIDDEN_KEY] } })) {
+            if (node.getPluginData(VERTICAL_TEXT_CANVAS_PREVIEW_HIDDEN_KEY) !== owner)
+                continue;
+            restoreVerticalTextCanvasPreviewHidden(node);
+        }
+    }
+    catch (e) {
+        console.warn('vertical text canvas preview: sweep failed', e);
+    }
+}
+function stripVerticalTextPluginDataDeep(node) {
+    for (const key of node.getPluginDataKeys()) {
+        if (key.startsWith('fgVerticalText'))
+            node.setPluginData(key, '');
+    }
+    if ('children' in node) {
+        for (const child of node.children)
+            stripVerticalTextPluginDataDeep(child);
+    }
+}
+/** The layer the result replaces on the canvas: the existing wrapper when adjusting, else the text itself. */
+function getVerticalTextCanvasAnchor(target) {
+    return target.isRerun && target.wrapperNode ? target.wrapperNode : target.textNode;
+}
+async function buildVerticalTextCanvasPreviewFor(target, req, state, stillHidden, isCurrent) {
+    const { textNode, isRerun } = target;
+    const anchor = getVerticalTextCanvasAnchor(target);
+    const parent = anchor.parent;
+    if (!parent || !('insertChild' in parent))
+        return;
+    await loadAllFontsForTextNode(textNode);
+    const sourceText = getVerticalTextSourceText(target, req);
+    if (countCodePoints(sourceText.replace(/\r/g, '').replace(/\n/g, '')) > VERTICAL_TEXT_MAX_FLAT_CODEPOINTS)
+        return;
+    const baseFontSize = getVerticalTextBaseFontSize(textNode);
+    const baseFontName = getVerticalTextBaseFontName(textNode);
+    const baseLineHeight = typeof textNode.lineHeight !== 'symbol' ? textNode.lineHeight : null;
+    let baseFills = textNode.fills;
+    if (typeof baseFills === 'symbol')
+        baseFills = [{ type: 'SOLID', color: { r: 0, g: 0, b: 0 } }];
+    const { lineTexts } = await getVerticalTextPreviewLines(textNode, sourceText, getVerticalTextWrapWidth(textNode, isRerun), baseFontName, baseFontSize);
+    const targetFontSize = req.fontSizePx > 0 ? req.fontSizePx : baseFontSize;
+    const layout = computeVerticalTextLayout(sourceText, lineTexts, req, targetFontSize, baseLineHeight, baseFontSize);
+    const columnTexts = layout.columns.map(col => [...col].join('\n'));
+    const style = {
+        fontSizePx: req.fontSizePx,
+        keepCurrentFontStyle: req.keepCurrentFontStyle,
+        lineHeightPx: layout.effectiveLineHeight,
+        colPadding: getVerticalTextColumnPadding(textNode, isRerun, req.fontSizePx),
+    };
+    await smartLoadFont(baseFontName);
+    const owner = await getVerticalTextCanvasPreviewOwner();
+    // Nothing below waits, so a clear or a newer build can only have happened before this point.
+    if (!isCurrent())
+        return;
+    const wrapper = createVerticalTextWrapperFrame();
+    wrapper.name = '縦書き Preview';
+    wrapper.setPluginData(VERTICAL_TEXT_CANVAS_PREVIEW_KEY, owner);
+    // Tracked before it is filled, so a failure part-way still gets cleaned up.
+    state.previewNodes.push(wrapper);
+    const container = parent;
+    container.insertChild(container.children.indexOf(anchor) + 1, wrapper);
+    if ('layoutPositioning' in anchor && anchor.layoutPositioning === 'ABSOLUTE') {
+        wrapper.layoutPositioning = 'ABSOLUTE';
+    }
+    wrapper.x = anchor.x;
+    wrapper.y = anchor.y;
+    const styleTemplate = req.keepCurrentFontStyle ? textNode.clone() : null;
+    if (styleTemplate)
+        styleTemplate.visible = false;
+    try {
+        const main = textNode.clone();
+        main.visible = true;
+        applyVerticalTextColumnStyle(main, columnTexts[0] || '', style);
+        wrapper.appendChild(wrapVerticalTextColumn(main, 0, style.colPadding));
+        insertVerticalTextExtraColumns(wrapper, columnTexts, style, {
+            styleTemplate,
+            fontName: baseFontName,
+            fontSize: baseFontSize,
+            fills: baseFills,
+            letterSpacingFrom: textNode,
+        });
+    }
+    finally {
+        if (styleTemplate && !styleTemplate.removed)
+            styleTemplate.remove();
+    }
+    // Clones carry the original's vertical-text data; the preview must never be mistaken for real output.
+    stripVerticalTextPluginDataDeep(wrapper);
+    wrapper.setPluginData(VERTICAL_TEXT_CANVAS_PREVIEW_KEY, owner);
+    wrapper.locked = true;
+    if (state.hiddenNodes.some(node => node.id === anchor.id)) {
+        stillHidden.add(anchor.id);
+    }
+    else if (anchor.visible) {
+        anchor.visible = false;
+        anchor.setPluginData(VERTICAL_TEXT_CANVAS_PREVIEW_HIDDEN_KEY, owner);
+        state.hiddenNodes.push(anchor);
+        stillHidden.add(anchor.id);
+    }
+}
+/**
+ * Replace the canvas preview with one for `targets`. The new preview is built before the old one is
+ * removed, so dragging a slider never flashes the original text in between.
+ */
+async function replaceVerticalTextCanvasPreview(targets, req) {
+    const generation = ++verticalTextCanvasPreviewGeneration;
+    const isCurrent = () => generation === verticalTextCanvasPreviewGeneration;
+    // One shared state for old and new: whatever interrupts the build, a clear finds every node.
+    const state = verticalTextCanvasPreview || (verticalTextCanvasPreview = { previewNodes: [], hiddenNodes: [] });
+    const stalePreviewNodes = new Set(state.previewNodes);
+    const stillHidden = new Set();
+    let built = 0;
+    for (const target of targets.slice(0, VERTICAL_TEXT_CANVAS_PREVIEW_MAX_TARGETS)) {
+        try {
+            await buildVerticalTextCanvasPreviewFor(target, req, state, stillHidden, isCurrent);
+            built++;
+        }
+        catch (e) {
+            console.warn('vertical text canvas preview failed for node', target.textNode.id, e);
+        }
+        if (!isCurrent())
+            return built;
+    }
+    for (const node of stalePreviewNodes)
+        removeVerticalTextCanvasPreviewNode(node);
+    for (const node of state.hiddenNodes) {
+        if (!stillHidden.has(node.id))
+            restoreVerticalTextCanvasPreviewHidden(node);
+    }
+    state.previewNodes = state.previewNodes.filter(node => !stalePreviewNodes.has(node));
+    state.hiddenNodes = state.hiddenNodes.filter(node => stillHidden.has(node.id));
+    return built;
+}
+// ── Vertical text → back to horizontal ───────────────────────────────────────
+/** Plugin-data key holding the text's horizontal layout from before its first conversion. */
+const VERTICAL_TEXT_HORIZONTAL_STYLE_KEY = 'fgVerticalTextHorizontalStyle';
+function captureVerticalTextHorizontalStyle(tn) {
+    return {
+        textAutoResize: tn.textAutoResize,
+        width: tn.width,
+        height: tn.height,
+        textAlignHorizontal: tn.textAlignHorizontal,
+        textAlignVertical: tn.textAlignVertical,
+        lineHeight: typeof tn.lineHeight !== 'symbol' ? tn.lineHeight : null,
+        paragraphSpacing: tn.paragraphSpacing,
+        fontSize: typeof tn.fontSize === 'number' ? tn.fontSize : null,
+    };
+}
+function readVerticalTextHorizontalStyle(tn) {
+    const raw = tn.getPluginData(VERTICAL_TEXT_HORIZONTAL_STYLE_KEY);
+    if (!raw)
+        return null;
+    try {
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? parsed : null;
+    }
+    catch (_a) {
+        return null;
+    }
+}
+/** Vertical presentation forms → the horizontal punctuation they came from. */
+const UNICODE_HORIZONTAL_FROM_VERTICAL_MAP = (() => {
+    const map = {};
+    for (const horizontal of Object.keys(UNICODE_VERTICAL_PRESENTATION_MAP)) {
+        map[UNICODE_VERTICAL_PRESENTATION_MAP[horizontal]] = horizontal;
+    }
+    return map;
+})();
+function revertUnicodeVerticalPresentationForms(s) {
+    var _a;
+    let out = '';
+    for (const ch of s) {
+        out += (_a = UNICODE_HORIZONTAL_FROM_VERTICAL_MAP[ch]) !== null && _a !== void 0 ? _a : ch;
+    }
+    return out;
+}
+/**
+ * Turn a vertical-text layout back into one horizontal text layer where its wrapper sat. Keeps the
+ * text layer that carries the original content (and its fills/font), restores the horizontal layout
+ * captured at the first conversion, and removes the column frames. Returns the restored layer.
+ */
+async function resetVerticalTextToHorizontal(target) {
+    const { textNode, wrapperNode, inferredTarget } = target;
+    const storedContent = textNode.getPluginData('fgVerticalTextOriginalContent')
+        || (wrapperNode ? wrapperNode.getPluginData('fgVerticalTextOriginalContent') : '');
+    const currentText = (storedContent || (inferredTarget === null || inferredTarget === void 0 ? void 0 : inferredTarget.sourceText) || stripVerticalColumnBreaks(textNode.characters))
+        .replace(/\r/g, '');
+    // The stored original holds vertical punctuation forms when that option was on; undo them. With the
+    // option off, any such characters were typed by the user and stay.
+    const horizontalText = textNode.getPluginData('fgVerticalTextUnicodeVerticalPunctuation') === 'false'
+        ? currentText
+        : revertUnicodeVerticalPresentationForms(currentText);
+    const snapshot = readVerticalTextHorizontalStyle(textNode);
+    const keptFontStyle = textNode.getPluginData('fgVerticalTextKeepCurrentFontStyle') === 'true';
+    await loadAllFontsForTextNode(textNode);
+    // Lift the text out to where the wrapper sits, then clear away the columns.
+    if (wrapperNode && !wrapperNode.removed && wrapperNode.parent && 'insertChild' in wrapperNode.parent) {
+        const parent = wrapperNode.parent;
+        const index = parent.children.indexOf(wrapperNode);
+        const x = wrapperNode.x;
+        const y = wrapperNode.y;
+        parent.insertChild(Math.max(0, index), textNode);
+        if (wrapperNode.layoutPositioning === 'ABSOLUTE')
+            textNode.layoutPositioning = 'ABSOLUTE';
+        const parentIsAutoLayout = 'layoutMode' in parent && parent.layoutMode !== 'NONE';
+        if (!parentIsAutoLayout || textNode.layoutPositioning === 'ABSOLUTE') {
+            textNode.x = x;
+            textNode.y = y;
+        }
+        const inferredContainerIds = new Set(((inferredTarget === null || inferredTarget === void 0 ? void 0 : inferredTarget.columns) || []).map(col => col.container.id));
+        const columnNodes = wrapperNode.children.filter(child => inferredTarget
+            ? inferredContainerIds.has(child.id)
+            : child.getPluginData('fgVerticalTextColFrame') === 'true' || child.getPluginData('fgVerticalTextExtra') === 'true');
+        for (const child of columnNodes) {
+            if (child.id !== textNode.id && !child.removed)
+                child.remove();
+        }
+        if (wrapperNode.children.length === 0) {
+            wrapperNode.remove();
+        }
+    }
+    // Widen first so the full text does not lay out one glyph per line in the ~0px column box.
+    textNode.textAutoResize = 'WIDTH_AND_HEIGHT';
+    textNode.characters = horizontalText;
+    if (snapshot) {
+        if (typeof snapshot.fontSize === 'number' && snapshot.fontSize > 0)
+            textNode.fontSize = snapshot.fontSize;
+        textNode.textAlignHorizontal = snapshot.textAlignHorizontal;
+        textNode.textAlignVertical = snapshot.textAlignVertical;
+        textNode.lineHeight = snapshot.lineHeight || { unit: 'AUTO' };
+        if (typeof snapshot.paragraphSpacing === 'number')
+            textNode.paragraphSpacing = snapshot.paragraphSpacing;
+        if (snapshot.textAutoResize !== 'WIDTH_AND_HEIGHT') {
+            // Fixed width (and height for NONE) as the layer had before it was converted.
+            textNode.textAutoResize = 'NONE';
+            textNode.resize(Math.max(1, snapshot.width || 1), Math.max(1, snapshot.height || 1));
+            textNode.textAutoResize = snapshot.textAutoResize === 'HEIGHT' ? 'HEIGHT' : 'NONE';
+        }
+    }
+    else if (!keptFontStyle) {
+        // Converted before layouts were recorded: undo what conversion changed with plain defaults.
+        textNode.textAlignHorizontal = 'LEFT';
+        textNode.lineHeight = { unit: 'AUTO' };
+    }
+    for (const key of textNode.getPluginDataKeys()) {
+        if (key.startsWith('fgVerticalText'))
+            textNode.setPluginData(key, '');
+    }
+    return textNode;
+}
 function normalizeFontPreviewBookmarks(raw) {
     const empty = { lists: [], lastSelectedListId: null };
     if (!raw || typeof raw !== 'object')
@@ -498,6 +1287,18 @@ function normalizeFontPreviewBookmarks(raw) {
     }
     return { lists, lastSelectedListId };
 }
+// ── Quick-action launch commands (manifest `menu`) ────────────────────────────
+// Each manifest command id maps to the quick action name the UI knows it by
+// (`task.name` in ui/features/agent/tasks/*). Keep these ids stable once shipped:
+// they are the contract with the manifest, while the menu labels can change freely.
+const LAUNCH_COMMAND_ACTIONS = {
+    'qa:easy-wrapper': 'Easy wrapper',
+    'qa:create-icon': 'Create icon',
+    'qa:set-image-fill': 'Set image fill',
+    'qa:hue-shift': 'HUE shift'
+};
+// A plain run has an empty `figma.command`; 'qa:open-chat' has no entry above. Both just open the UI.
+let pendingLaunchAction = LAUNCH_COMMAND_ACTIONS[figma.command] || null;
 figma.showUI(__html__, {
     width: 480,
     height: 700,
@@ -761,55 +1562,12 @@ function simulateOklchGradient(gradient) {
     });
     return Object.assign(Object.assign({}, gradient), { gradientStops: dedupeSimulatedGradientStops(expanded) });
 }
-// Helper function to modify gradient hues using OKLCH
-function modifyGradientHue(gradient, targetHue) {
-    const modifiedStops = gradient.gradientStops.map(stop => {
-        const oklch = rgbToOklch(stop.color.r, stop.color.g, stop.color.b);
-        const newRgb = oklchToRgb(oklch.l, oklch.c, targetHue);
-        return Object.assign(Object.assign({}, stop), { color: Object.assign(Object.assign({}, stop.color), { r: newRgb.r, g: newRgb.g, b: newRgb.b }) });
-    });
-    return Object.assign(Object.assign({}, gradient), { gradientStops: modifiedStops });
-}
-// Smart setFill that preserves gradients by modifying hue
-function smartSetFill(node, targetColor) {
-    const currentFills = node.fills;
-    if (currentFills === figma.mixed || !Array.isArray(currentFills) || currentFills.length === 0) {
-        // No fills or mixed state, set solid color
-        node.fills = [{ type: 'SOLID', color: { r: targetColor.r, g: targetColor.g, b: targetColor.b } }];
-        return true;
-    }
-    // Check if there are any gradients
-    const hasGradients = currentFills.some(fill => fill.type === 'GRADIENT_LINEAR' ||
-        fill.type === 'GRADIENT_RADIAL' ||
-        fill.type === 'GRADIENT_ANGULAR' ||
-        fill.type === 'GRADIENT_DIAMOND');
-    if (!hasGradients) {
-        // No gradients, set solid color
-        node.fills = [{ type: 'SOLID', color: { r: targetColor.r, g: targetColor.g, b: targetColor.b } }];
-        return true;
-    }
-    // Convert target color to OKLCH to get target hue
-    const targetOklch = rgbToOklch(targetColor.r, targetColor.g, targetColor.b);
-    const targetHue = targetOklch.h;
-    // Modify all gradients by changing their hue
-    const modifiedFills = currentFills.map(fill => {
-        if (fill.type === 'GRADIENT_LINEAR' ||
-            fill.type === 'GRADIENT_RADIAL' ||
-            fill.type === 'GRADIENT_ANGULAR' ||
-            fill.type === 'GRADIENT_DIAMOND') {
-            return modifyGradientHue(fill, targetHue);
-        }
-        return fill;
-    });
-    node.fills = modifiedFills;
-    return true;
-}
 function splitNameIntoTokens(name) {
     return name
         .trim()
         .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
         .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-        .replace(/[_/\-]+/g, ' ')
+        .replace(/[_/-]+/g, ' ')
         .replace(/\s+/g, ' ')
         .split(' ')
         .map(token => token.trim())
@@ -1280,6 +2038,7 @@ async function resolveInstanceMainComponent(instance) {
                 return loaded;
         }
         if (!dynamicPage) {
+            // eslint-disable-next-line @figma/figma-plugins/ban-deprecated-sync-prop-getters -- only outside dynamic-page mode
             return (_a = instance.mainComponent) !== null && _a !== void 0 ? _a : null;
         }
         return null;
@@ -1288,6 +2047,7 @@ async function resolveInstanceMainComponent(instance) {
         console.warn('Failed to resolve main component for instance', instance.id, error);
         if (!dynamicPage) {
             try {
+                // eslint-disable-next-line @figma/figma-plugins/ban-deprecated-sync-prop-getters -- only outside dynamic-page mode
                 return (_b = instance.mainComponent) !== null && _b !== void 0 ? _b : null;
             }
             catch (_d) {
@@ -1371,22 +2131,31 @@ function collectComponentInventoryRoots(scope) {
     }
     return roots;
 }
-function collectComponentInventoryNodes(roots) {
+/** Lets Figma repaint and handle input during long loops. */
+function yieldToFigma() {
+    return new Promise(resolve => setTimeout(resolve, 0));
+}
+async function collectComponentInventoryNodes(roots, includeNestedInstances) {
     const nodes = [];
     const seen = new Set();
-    const visit = (node) => {
+    const visit = async (node) => {
         if (seen.has(node.id))
             return;
         seen.add(node.id);
         nodes.push(node);
+        if (nodes.length % 500 === 0)
+            await yieldToFigma();
+        // Everything inside an instance is filtered out later unless nested instances are wanted.
+        if (node.type === 'INSTANCE' && !includeNestedInstances)
+            return;
         if ('children' in node) {
             for (const child of node.children) {
-                visit(child);
+                await visit(child);
             }
         }
     };
     for (const root of roots) {
-        visit(root);
+        await visit(root);
     }
     return nodes;
 }
@@ -1445,7 +2214,7 @@ async function buildAllComponentsInventory(scope, options = {}) {
         await figma.loadAllPagesAsync();
     }
     const roots = collectComponentInventoryRoots(scope);
-    const nodes = collectComponentInventoryNodes(roots);
+    const nodes = await collectComponentInventoryNodes(roots, includeNestedInstances);
     const setGroups = new Map();
     const componentItems = new Map();
     const ensureSetGroup = (key, name, source, page, nodeId = null) => {
@@ -1634,64 +2403,61 @@ const loadingFontsPromises = new Map();
  * It also prevents concurrent figma.loadFontAsync calls for the same font.
  */
 async function smartLoadFont(font) {
-    const key = `${font.family}::${font.style}`;
-    if (loadedFontsCache.has(key))
-        return font;
-    // If already loading this font, wait for the existing promise
-    if (loadingFontsPromises.has(key)) {
-        try {
-            await loadingFontsPromises.get(key);
-            return font;
-        }
-        catch (err) {
-            // If the primary loading failed, try variations below
-        }
-    }
-    // Try loading the exact font first
-    const tryLoad = async (f) => {
-        const k = `${f.family}::${f.style}`;
-        if (loadedFontsCache.has(k))
-            return true;
-        try {
-            await figma.loadFontAsync(f);
-            loadedFontsCache.add(k);
-            return true;
-        }
-        catch (_a) {
-            return false;
-        }
-    };
-    if (await tryLoad(font))
+    if (await tryLoadFont(font))
         return font;
     // Generate style name variations to handle different font naming conventions.
     // e.g. "SemiBold" ↔ "Semi Bold", "ExtraLight" ↔ "Extra Light", "ExtraBold" ↔ "Extra Bold"
-    const styleVariations = [];
-    const s = font.style;
-    if (/[a-z][A-Z]/.test(s)) {
-        // CamelCase → spaced: "SemiBold" → "Semi Bold"
-        styleVariations.push(s.replace(/([a-z])([A-Z])/g, '$1 $2'));
-    }
-    if (s.includes(' ')) {
-        // Spaced → CamelCase: "Semi Bold" → "SemiBold"
-        styleVariations.push(s.replace(/ /g, ''));
-    }
-    // Also try same-family Regular as a last resort within the family
-    if (s !== 'Regular') {
-        styleVariations.push('Regular');
-    }
-    for (const variant of styleVariations) {
-        const variantFont = { family: font.family, style: variant };
-        if (await tryLoad(variantFont)) {
-            console.log(`Font style "${font.family} ${s}" not found, loaded "${variant}" instead`);
-            return variantFont;
+    const { family, style } = font;
+    const candidates = [];
+    if (/[a-z][A-Z]/.test(style))
+        candidates.push({ family, style: style.replace(/([a-z])([A-Z])/g, '$1 $2') });
+    if (style.includes(' '))
+        candidates.push({ family, style: style.replace(/ /g, '') });
+    if (style !== 'Regular')
+        candidates.push({ family, style: 'Regular' });
+    candidates.push({ family: 'Inter', style: 'Regular' });
+    for (const candidate of candidates) {
+        if (await tryLoadFont(candidate)) {
+            reportFontSubstitution(font, candidate);
+            return candidate;
         }
     }
-    // Final fallback: Inter Regular
-    const fallback = { family: 'Inter', style: 'Regular' };
-    if (await tryLoad(fallback))
-        return fallback;
-    console.error('Critical failure: Could not even load Inter Regular fallback');
-    return fallback;
+    throw new Error(`Font "${family} ${style}" is not available, and Inter could not be loaded either`);
+}
+/** Loads exactly this font, sharing one request between concurrent callers. */
+async function tryLoadFont(font) {
+    const key = `${font.family}::${font.style}`;
+    if (loadedFontsCache.has(key))
+        return true;
+    let pending = loadingFontsPromises.get(key);
+    if (!pending) {
+        pending = figma.loadFontAsync(font);
+        loadingFontsPromises.set(key, pending);
+    }
+    try {
+        await pending;
+        loadedFontsCache.add(key);
+        return true;
+    }
+    catch (_a) {
+        return false;
+    }
+    finally {
+        loadingFontsPromises.delete(key);
+    }
+}
+const reportedFontSubstitutions = new Set();
+/** Tells the user once per session when text ends up in a different font than requested. */
+function reportFontSubstitution(requested, used) {
+    const requestedName = `${requested.family} ${requested.style}`;
+    const usedName = `${used.family} ${used.style}`;
+    // "SemiBold" and "Semi Bold" are the same font under two names.
+    if (requestedName.replace(/ /g, '').toLowerCase() === usedName.replace(/ /g, '').toLowerCase())
+        return;
+    if (reportedFontSubstitutions.has(requestedName))
+        return;
+    reportedFontSubstitutions.add(requestedName);
+    figma.ui.postMessage({ type: 'font-substituted', requested: requestedName, used: usedName });
 }
 function decodeBase64ToBytes(base64) {
     const cleaned = String(base64 || '').replace(/^data:[^,]+,/, '');
@@ -1896,7 +2662,7 @@ async function loadAllFontsForTextNode(textNode) {
     }
     // Load fonts sequentially to avoid triggering CppVm conflicts
     for (const font of fontsToLoad) {
-        await smartLoadFont(font);
+        await tryLoadFont(font);
     }
 }
 // Load every font used in a text sublayer node (for STICKY and SHAPE_WITH_TEXT nodes)
@@ -1922,7 +2688,7 @@ async function loadAllFontsForTextSublayerNode(textSublayer) {
     }
     // Load fonts sequentially to avoid triggering CppVm conflicts
     for (const font of fontsToLoad) {
-        await smartLoadFont(font);
+        await tryLoadFont(font);
     }
 }
 function getTextFormattingTarget(node) {
@@ -2060,9 +2826,6 @@ async function reapplyTextStylesAfterReplace(textNode, segments, originalLength,
         }
         lastEnd = end;
     }
-}
-function escapeRegex(str) {
-    return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 function parseRegexLiteral(input) {
     if (!input.startsWith('/'))
@@ -2214,7 +2977,7 @@ function findSubstringTextRange(fullText, query, occurrence = 0) {
     var _a, _b, _d, _f;
     if (!query || !fullText)
         return null;
-    const stripQuotes = (s) => s.replace(/^[\"'""''「『【（(﹁]+/, '').replace(/[\"'""''」』】）)﹂]+$/, '');
+    const stripQuotes = (s) => s.replace(/^["'""''「『【（(﹁]+/, '').replace(/["'""''」』】）)﹂]+$/, '');
     const findNth = (haystack, needle, n) => {
         let from = 0;
         let idx = -1;
@@ -2667,8 +3430,7 @@ async function applyFontMappingRangeOps(target, start, end, slice) {
         }
     }
     if (slice.applyFont && slice.fontFamily && slice.fontStyle) {
-        await smartLoadFont({ family: slice.fontFamily, style: slice.fontStyle });
-        tn.setRangeFontName(start, end, { family: slice.fontFamily, style: slice.fontStyle });
+        tn.setRangeFontName(start, end, await smartLoadFont({ family: slice.fontFamily, style: slice.fontStyle }));
     }
     if (slice.applyFont && slice.fontSize != null && typeof slice.fontSize === 'number') {
         tn.setRangeFontSize(start, end, slice.fontSize);
@@ -3022,9 +3784,21 @@ function getTailwindClasses(node) {
     if ('strokes' in node && Array.isArray(node.strokes) && node.strokes.length > 0) {
         const stroke = node.strokes[0];
         if (stroke.type === 'SOLID' && stroke.visible !== false) {
-            const strokeWeight = 'strokeWeight' in node ? node.strokeWeight : 1;
+            const widths = getStrokeWidths(node);
             const hex = rgbToHex(stroke.color.r, stroke.color.g, stroke.color.b);
-            classes.push(`border-[${strokeWeight}px]`);
+            if (typeof widths === 'number') {
+                classes.push(`border-[${formatNumber(widths)}px]`);
+            }
+            else {
+                if (widths.top)
+                    classes.push(`border-t-[${formatNumber(widths.top)}px]`);
+                if (widths.right)
+                    classes.push(`border-r-[${formatNumber(widths.right)}px]`);
+                if (widths.bottom)
+                    classes.push(`border-b-[${formatNumber(widths.bottom)}px]`);
+                if (widths.left)
+                    classes.push(`border-l-[${formatNumber(widths.left)}px]`);
+            }
             classes.push(`border-[${hex}]`);
         }
     }
@@ -3261,10 +4035,17 @@ function getNodeCSSManual(node) {
     if ('strokes' in node && Array.isArray(node.strokes) && node.strokes.length > 0) {
         const stroke = node.strokes[0];
         if (stroke.type === 'SOLID' && stroke.visible !== false) {
-            const strokeWeight = 'strokeWeight' in node ? node.strokeWeight : 1;
+            const widths = getStrokeWidths(node);
             const strokeAlign = 'strokeAlign' in node ? node.strokeAlign : 'CENTER';
             const strokeColor = rgbToHex(stroke.color.r, stroke.color.g, stroke.color.b);
-            css.push(`border: ${strokeWeight}px solid ${strokeColor};`);
+            if (typeof widths === 'number') {
+                css.push(`border: ${formatNumber(widths)}px solid ${strokeColor};`);
+            }
+            else {
+                css.push(`border-style: solid;`);
+                css.push(`border-color: ${strokeColor};`);
+                css.push(`border-width: ${[widths.top, widths.right, widths.bottom, widths.left].map(w => `${formatNumber(w)}px`).join(' ')};`);
+            }
             // Handle stroke alignment
             if (strokeAlign === 'INSIDE') {
                 css.push(`box-sizing: border-box;`);
@@ -4014,7 +4795,6 @@ function isIconOrShapeNode(node) {
     if ((node.type === 'FRAME' || node.type === 'GROUP') && 'children' in node) {
         const children = node.children;
         if (children && children.length > 0) {
-            const vectorLikeTypes = new Set([...primitiveShapeTypes, 'GROUP', 'FRAME']);
             const allVectorLike = children.every((c) => {
                 if (primitiveShapeTypes.has(c.type))
                     return true;
@@ -4304,11 +5084,11 @@ async function autoBindInstanceSwapProperties(comp, moveComponentFn) {
                                 else {
                                     // If it's a raw node in another variant, replace it with an instance too
                                     const p = otherIcon.parent;
-                                    if (p && 'insertChild' in p) {
+                                    if (iconComponent && p && 'insertChild' in p) {
                                         const idx = p.children.indexOf(otherIcon);
                                         const otherOrigWidth = otherIcon.width;
                                         const otherOrigHeight = otherIcon.height;
-                                        const inst = targetInstance.mainComponent.createInstance();
+                                        const inst = iconComponent.createInstance();
                                         p.insertChild(idx, inst);
                                         // Resize the instance to match the original icon size (master may have been stretched)
                                         try {
@@ -5987,7 +6767,7 @@ function snapshotHueShiftNode(node) {
     }
     return snapshot;
 }
-function restoreHueShiftSnapshot(node, snapshot) {
+async function restoreHueShiftSnapshot(node, snapshot) {
     if (!snapshot)
         return;
     if ('fills' in node && Array.isArray(snapshot.fills)) {
@@ -6001,25 +6781,31 @@ function restoreHueShiftSnapshot(node, snapshot) {
     }
     if ('fillStyleId' in node && typeof snapshot.fillStyleId === 'string') {
         try {
-            node.fillStyleId = snapshot.fillStyleId;
+            await setNodeStyleId(node, 'Fill', snapshot.fillStyleId);
         }
-        catch (_error) { }
+        catch (error) {
+            console.warn('Could not restore the fill style', error);
+        }
     }
     if ('strokeStyleId' in node && typeof snapshot.strokeStyleId === 'string') {
         try {
-            node.strokeStyleId = snapshot.strokeStyleId;
+            await setNodeStyleId(node, 'Stroke', snapshot.strokeStyleId);
         }
-        catch (_error) { }
+        catch (error) {
+            console.warn('Could not restore the stroke style', error);
+        }
     }
     if ('effectStyleId' in node && typeof snapshot.effectStyleId === 'string') {
         try {
-            node.effectStyleId = snapshot.effectStyleId;
+            await setNodeStyleId(node, 'Effect', snapshot.effectStyleId);
         }
-        catch (_error) { }
+        catch (error) {
+            console.warn('Could not restore the effect style', error);
+        }
     }
     if ('children' in node && snapshot.children) {
         for (const child of node.children) {
-            restoreHueShiftSnapshot(child, snapshot.children.get(child.id));
+            await restoreHueShiftSnapshot(child, snapshot.children.get(child.id));
         }
     }
 }
@@ -6469,8 +7255,7 @@ async function exportWithCloneMethod(nodes, exportScale, pngs, commentMarker) {
             }
         }
         // Export the temporary frame
-        const png = await tempFrame.exportAsync({ format: 'PNG', constraint: { type: 'SCALE', value: exportScale } });
-        pngs.push({ name: 'Selection', data: Array.from(png) });
+        pngs.push({ name: 'Selection', data: await exportPngBytes(tempFrame, exportScale) });
     }
     finally {
         if (tempFrame) {
@@ -6478,37 +7263,90 @@ async function exportWithCloneMethod(nodes, exportScale, pngs, commentMarker) {
         }
     }
 }
+/** One width, or a width per side when the layer uses individual strokes (strokeWeight is then mixed). */
+function getStrokeWidths(node) {
+    const weight = 'strokeWeight' in node ? node.strokeWeight : 1;
+    if (typeof weight === 'number')
+        return weight;
+    if (!('strokeTopWeight' in node))
+        return 1;
+    const sides = node;
+    return {
+        top: sides.strokeTopWeight,
+        right: sides.strokeRightWeight,
+        bottom: sides.strokeBottomWeight,
+        left: sides.strokeLeftWeight
+    };
+}
+const MAX_EXPORT_DIMENSION = 4096;
+/** Lowers the scale for very large layers so one export cannot exhaust the plugin's memory. */
+function getSafeExportScale(node, scale) {
+    const longestSide = Math.max(node.width, node.height);
+    return longestSide > 0 ? Math.min(scale, MAX_EXPORT_DIMENSION / longestSide) : scale;
+}
+async function exportPngBytes(node, scale) {
+    const png = await node.exportAsync({
+        format: 'PNG',
+        constraint: { type: 'SCALE', value: getSafeExportScale(node, scale) }
+    });
+    return Array.from(png);
+}
 /** Same public endpoint pattern as translate.google.com (client=gtx); no API key. Unofficial / may change. */
 async function translateWithGtxClient(text, targetLang) {
     const trimmed = (text || '').trim();
     if (!trimmed)
         return '';
-    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(trimmed)}`;
-    const resp = await fetch(url);
-    if (!resp.ok) {
-        throw new Error(`Translation request failed (${resp.status})`);
-    }
-    const data = await resp.json();
-    const arr = data;
-    if (arr && arr[0] && Array.isArray(arr[0]) && arr[0][0] && Array.isArray(arr[0][0]) && arr[0][0][0]) {
-        return String(arr[0][0][0]);
-    }
-    return trimmed;
+    const parts = await Promise.all(splitForTranslation(trimmed).map(async (chunk) => {
+        var _a, _b;
+        const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(chunk)}`;
+        const resp = await fetch(url);
+        if (!resp.ok) {
+            throw new Error(`Translation request failed (${resp.status})`);
+        }
+        const data = await resp.json();
+        // data[0] holds one entry per sentence, each starting with the translated text.
+        const sentences = Array.isArray(data) && Array.isArray(data[0]) ? data[0] : [];
+        const translated = sentences
+            .map((sentence) => (Array.isArray(sentence) && typeof sentence[0] === 'string' ? sentence[0] : ''))
+            .join('');
+        if (!translated)
+            throw new Error('Translation response was empty');
+        // The service trims the chunk; put back the whitespace between chunks.
+        return translated.trim() + ((_b = (_a = /\s+$/.exec(chunk)) === null || _a === void 0 ? void 0 : _a[0]) !== null && _b !== void 0 ? _b : '');
+    }));
+    return parts.join('').trim();
 }
+/** The text goes in the URL, so long text is split at line or sentence ends. */
+function splitForTranslation(text, maxLength = 1500) {
+    const chunks = [];
+    let rest = text;
+    while (rest.length > maxLength) {
+        const head = rest.slice(0, maxLength);
+        const breakPattern = /\n+|[.!?]\s+|[。！？]/g;
+        let cut = maxLength;
+        let match;
+        while ((match = breakPattern.exec(head)) !== null)
+            cut = match.index + match[0].length;
+        chunks.push(rest.slice(0, cut));
+        rest = rest.slice(cut);
+    }
+    if (rest)
+        chunks.push(rest);
+    return chunks;
+}
+/** Translates each string. An entry is null when its request failed. */
 async function translateStringsWithGtx(strings, targetLang) {
     const CONCURRENCY = 5;
-    const out = new Array(strings.length);
+    const out = new Array(strings.length).fill(null);
     let nextIndex = 0;
     async function worker() {
-        while (true) {
+        while (nextIndex < strings.length) {
             const i = nextIndex++;
-            if (i >= strings.length)
-                return;
             try {
                 out[i] = await translateWithGtxClient(strings[i], targetLang);
             }
-            catch (_a) {
-                out[i] = strings[i];
+            catch (error) {
+                console.warn('Translation failed', error);
             }
         }
     }
@@ -6718,21 +7556,6 @@ async function randomizeInstancesRecursivelyInNode(node, startIndex, randomizeCo
         }
     }
     return randomizedCount;
-}
-function collectInstanceNodesInSubtree(node, includeSelf = true) {
-    const instances = [];
-    const visit = (current, allowCurrent) => {
-        if (allowCurrent && current.type === 'INSTANCE') {
-            instances.push(current);
-        }
-        if ('children' in current) {
-            for (const child of current.children) {
-                visit(child, true);
-            }
-        }
-    };
-    visit(node, includeSelf);
-    return instances;
 }
 function collectTopLevelInstanceNodesInSubtree(node, includeSelf = true) {
     const instances = [];
@@ -7014,20 +7837,21 @@ function stripColorBindingsFromEffects(effects) {
     });
     return { effects: next, changed };
 }
+/** With on-demand pages Figma only accepts the async style setters; the plain properties throw. */
+async function setNodeStyleId(node, kind, styleId) {
+    const current = node[`${kind.toLowerCase()}StyleId`];
+    const setter = node[`set${kind}StyleIdAsync`];
+    if (typeof current !== 'string' || current === styleId || typeof setter !== 'function')
+        return false;
+    await setter.call(node, styleId);
+    return true;
+}
 async function quickDetachColorOnNode(node) {
     let touched = false;
     try {
-        if ('fillStyleId' in node && typeof node.fillStyleId === 'string' && node.fillStyleId) {
-            node.fillStyleId = '';
-            touched = true;
-        }
-        if ('strokeStyleId' in node && typeof node.strokeStyleId === 'string' && node.strokeStyleId) {
-            node.strokeStyleId = '';
-            touched = true;
-        }
-        if ('effectStyleId' in node && typeof node.effectStyleId === 'string' && node.effectStyleId) {
-            node.effectStyleId = '';
-            touched = true;
+        for (const kind of ['Fill', 'Stroke', 'Effect']) {
+            if (await setNodeStyleId(node, kind, ''))
+                touched = true;
         }
     }
     catch (e) {
@@ -7074,10 +7898,8 @@ async function quickDetachColorOnNode(node) {
             }
         }
         try {
-            if ('fillStyleId' in textTarget && typeof textTarget.fillStyleId === 'string' && textTarget.fillStyleId) {
-                textTarget.fillStyleId = '';
+            if (await setNodeStyleId(textTarget, 'Fill', ''))
                 touched = true;
-            }
         }
         catch (e) {
             /* ignore */
@@ -7475,20 +8297,6 @@ function removeInnerHolesPolygonCentroid(points) {
     }
     const factor = 1 / (3 * areaFactor);
     return { x: cx * factor, y: cy * factor };
-}
-function removeInnerHolesPointInPolygon(point, polygon) {
-    if (polygon.length < 3)
-        return false;
-    let inside = false;
-    for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
-        const pi = polygon[i];
-        const pj = polygon[j];
-        const intersects = (pi.y > point.y) !== (pj.y > point.y) &&
-            point.x < ((pj.x - pi.x) * (point.y - pi.y)) / ((pj.y - pi.y) || 1e-12) + pi.x;
-        if (intersects)
-            inside = !inside;
-    }
-    return inside;
 }
 function splitSvgPathIntoSubpaths(pathData) {
     const trimmed = String(pathData || '').trim();
@@ -8444,12 +9252,7 @@ async function runLocalRemoveInnerHoles() {
                 removedSubpaths += simplifiedPaths.removedSubpaths;
             }
             else if (simplifiedNetwork) {
-                if ('setVectorNetworkAsync' in target && typeof target.setVectorNetworkAsync === 'function') {
-                    await target.setVectorNetworkAsync(simplifiedNetwork.vectorNetwork);
-                }
-                else {
-                    target.vectorNetwork = simplifiedNetwork.vectorNetwork;
-                }
+                await target.setVectorNetworkAsync(simplifiedNetwork.vectorNetwork);
                 removedLoops += simplifiedNetwork.removedLoops;
             }
             updated++;
@@ -9528,12 +10331,7 @@ async function runLocalFixShapeIssues(options) {
                 if (networkChangeCount > 0) {
                     const nextNetwork = vectorFixStateToNetwork(nextState);
                     try {
-                        if (typeof vectorNode.setVectorNetworkAsync === 'function') {
-                            await vectorNode.setVectorNetworkAsync(nextNetwork);
-                        }
-                        else {
-                            vectorNode.vectorNetwork = nextNetwork;
-                        }
+                        await vectorNode.setVectorNetworkAsync(nextNetwork);
                     }
                     catch (applyError) {
                         const message = applyError instanceof Error ? applyError.message : String(applyError);
@@ -9864,8 +10662,25 @@ function deriveQuadFromVectorNetwork(vn) {
     const quad = validQuad(corners);
     return quad ? { quad: perspectiveOrientQuad(quad), derivedBy } : null;
 }
+// The UI waits for an answer to every request, so an unexpected failure always gets one.
 figma.ui.onmessage = async (msg) => {
-    var _a, _b, _d, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s, _t, _u, _v, _w, _x, _y, _z, _0, _1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, _13, _14, _15, _16, _17, _18, _19, _20, _21, _22, _23, _24, _25, _26, _27, _28, _29, _30, _31, _32, _33, _34, _35, _36, _37, _38, _39, _40, _41, _42, _43, _44, _45, _46, _47, _48, _49, _50, _51;
+    try {
+        await handleUiMessage(msg);
+    }
+    catch (error) {
+        console.error(`"${msg.type}" failed:`, error);
+        const message = (error instanceof Error && error.message) || 'Something went wrong';
+        if (msg.type === 'execute-commands') {
+            figma.commitUndo();
+            figma.ui.postMessage({ type: 'commands-executed', success: 0, failed: 1, skipped: 0, error: { message }, commands: [] });
+        }
+        else {
+            figma.ui.postMessage({ type: 'error', message });
+        }
+    }
+};
+async function handleUiMessage(msg) {
+    var _a, _b, _d, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s, _t, _u, _v, _w, _x, _y, _z, _0, _1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, _13, _14, _15, _16, _17, _18, _19, _20, _21, _22, _23, _24, _25, _26, _27, _28, _29, _30, _31, _32, _33, _34, _35, _36, _37, _38, _39, _40, _41, _42, _43, _44, _45, _46, _47, _48, _49, _50;
     // Handle cancellation requests immediately, before the switch
     if (msg.type === 'cancel-execution') {
         executionCancelled = true;
@@ -9874,6 +10689,13 @@ figma.ui.onmessage = async (msg) => {
     }
     const selection = figma.currentPage.selection;
     switch (msg.type) {
+        // Sent once by the UI when its message router is live. Replies with the quick
+        // action the plugin was launched with, if any, so the UI can open it.
+        case 'ui-ready': {
+            figma.ui.postMessage({ type: 'launch-action', action: pendingLaunchAction });
+            pendingLaunchAction = null;
+            break;
+        }
         case 'resize': {
             if (msg.width && msg.height) {
                 const w = Math.round(msg.width);
@@ -9895,16 +10717,20 @@ figma.ui.onmessage = async (msg) => {
         }
         case 'load-settings': {
             try {
-                const provider = await figma.clientStorage.getAsync(SETTINGS_KEYS.PROVIDER) || 'gemini';
-                const aiOffMode = await figma.clientStorage.getAsync(SETTINGS_KEYS.AI_OFF_MODE) === true;
-                const geminiApiKey = await figma.clientStorage.getAsync(SETTINGS_KEYS.GEMINI_API_KEY) || '';
-                const geminiModel = await figma.clientStorage.getAsync(SETTINGS_KEYS.GEMINI_MODEL) || 'gemini-3-flash-preview';
-                const openaiApiKey = await figma.clientStorage.getAsync(SETTINGS_KEYS.OPENAI_API_KEY) || '';
-                const openaiModel = await figma.clientStorage.getAsync(SETTINGS_KEYS.OPENAI_MODEL) || 'gpt-5';
-                const legacyOpenaiBaseUrl = await figma.clientStorage.getAsync(SETTINGS_KEYS.OPENAI_BASE_URL) || 'https://api.openai.com/v1';
+                // Read everything at once: one by one, the round trips add up to a visible delay.
+                const storageKeys = Object.values(SETTINGS_KEYS);
+                const storedValues = await Promise.all(storageKeys.map((key) => figma.clientStorage.getAsync(key)));
+                const stored = new Map(storageKeys.map((key, index) => [key, storedValues[index]]));
+                const provider = stored.get(SETTINGS_KEYS.PROVIDER) || 'gemini';
+                const aiOffMode = stored.get(SETTINGS_KEYS.AI_OFF_MODE) === true;
+                const geminiApiKey = stored.get(SETTINGS_KEYS.GEMINI_API_KEY) || '';
+                const geminiModel = stored.get(SETTINGS_KEYS.GEMINI_MODEL) || 'gemini-3-flash-preview';
+                const openaiApiKey = stored.get(SETTINGS_KEYS.OPENAI_API_KEY) || '';
+                const openaiModel = stored.get(SETTINGS_KEYS.OPENAI_MODEL) || 'gpt-5';
+                const legacyOpenaiBaseUrl = stored.get(SETTINGS_KEYS.OPENAI_BASE_URL) || 'https://api.openai.com/v1';
                 const DEFAULT_OFFICIAL_OPENAI_BASE = 'https://api.openai.com/v1';
                 const DEFAULT_OLLAMA_BASE = 'http://localhost:11434/v1';
-                const storedOllamaBaseUrl = await figma.clientStorage.getAsync(SETTINGS_KEYS.OLLAMA_BASE_URL);
+                const storedOllamaBaseUrl = stored.get(SETTINGS_KEYS.OLLAMA_BASE_URL);
                 let ollamaBaseUrl = (typeof storedOllamaBaseUrl === 'string' && storedOllamaBaseUrl.trim())
                     ? storedOllamaBaseUrl.trim()
                     : '';
@@ -9914,45 +10740,46 @@ figma.ui.onmessage = async (msg) => {
                         ? leg
                         : DEFAULT_OLLAMA_BASE;
                 }
-                const ollamaModel = await figma.clientStorage.getAsync(SETTINGS_KEYS.OLLAMA_MODEL) || 'llama3.2';
-                const ollamaApiKey = await figma.clientStorage.getAsync(SETTINGS_KEYS.OLLAMA_API_KEY) || '';
-                const ollamaShowLocalRaw = await figma.clientStorage.getAsync(SETTINGS_KEYS.OLLAMA_SHOW_LOCAL_MODELS_IN_ASSISTANT_MENU);
+                const ollamaModel = stored.get(SETTINGS_KEYS.OLLAMA_MODEL) || 'llama3.2';
+                const ollamaApiKey = stored.get(SETTINGS_KEYS.OLLAMA_API_KEY) || '';
+                const ollamaShowLocalRaw = stored.get(SETTINGS_KEYS.OLLAMA_SHOW_LOCAL_MODELS_IN_ASSISTANT_MENU);
                 const ollamaShowLocalModelsInAssistantMenu = ollamaShowLocalRaw !== false;
-                const anthropicApiKey = await figma.clientStorage.getAsync(SETTINGS_KEYS.ANTHROPIC_API_KEY) || '';
-                const anthropicModel = await figma.clientStorage.getAsync(SETTINGS_KEYS.ANTHROPIC_MODEL) || 'claude-sonnet-4-20250514';
-                const cssFormat = await figma.clientStorage.getAsync(SETTINGS_KEYS.CSS_FORMAT) || 'classes';
-                const selectionSizeLimit = await figma.clientStorage.getAsync(SETTINGS_KEYS.SELECTION_SIZE_LIMIT) || 200;
-                const auditSettings = await figma.clientStorage.getAsync(SETTINGS_KEYS.AUDIT_SETTINGS) || null;
-                const auditPresets = await figma.clientStorage.getAsync(SETTINGS_KEYS.AUDIT_PRESETS) || {};
-                const chatArchives = await figma.clientStorage.getAsync(SETTINGS_KEYS.CHAT_ARCHIVES) || [];
+                const cssFormat = stored.get(SETTINGS_KEYS.CSS_FORMAT) || 'classes';
+                const selectionSizeLimit = stored.get(SETTINGS_KEYS.SELECTION_SIZE_LIMIT) || 200;
+                const auditSettings = stored.get(SETTINGS_KEYS.AUDIT_SETTINGS) || null;
+                const auditPresets = stored.get(SETTINGS_KEYS.AUDIT_PRESETS) || {};
+                const chatArchives = stored.get(SETTINGS_KEYS.CHAT_ARCHIVES) || [];
                 // Calculate approximate size of archives
                 const archivesJson = JSON.stringify(chatArchives);
                 const archivesSize = archivesJson.length;
-                const customTones = await figma.clientStorage.getAsync(SETTINGS_KEYS.CUSTOM_TONES) || [];
-                const customImagePresets = await figma.clientStorage.getAsync(SETTINGS_KEYS.CUSTOM_IMAGE_PRESETS) || [];
-                const customReStylePresets = await figma.clientStorage.getAsync(SETTINGS_KEYS.CUSTOM_RE_STYLE_PRESETS) || [];
-                const customSmartRenamePresets = await figma.clientStorage.getAsync(SETTINGS_KEYS.CUSTOM_SMART_RENAME_PRESETS) || [];
-                const customStyleCategories = await figma.clientStorage.getAsync(SETTINGS_KEYS.CUSTOM_STYLE_CATEGORIES) || [];
-                const customQuickActions = sanitizeCustomQuickActions(await figma.clientStorage.getAsync(SETTINGS_KEYS.CUSTOM_QUICK_ACTIONS) || []);
-                const enabledModels = await figma.clientStorage.getAsync(SETTINGS_KEYS.ENABLED_MODELS) || null;
-                const figmaPersonalToken = await figma.clientStorage.getAsync(SETTINGS_KEYS.FIGMA_PERSONAL_TOKEN) || '';
-                const quiverApiKey = await figma.clientStorage.getAsync(SETTINGS_KEYS.QUIVER_API_KEY) || '';
-                const unsplashApiKey = await figma.clientStorage.getAsync(SETTINGS_KEYS.UNSPLASH_API_KEY) || '';
-                const pixabayApiKey = await figma.clientStorage.getAsync(SETTINGS_KEYS.PIXABAY_API_KEY) || '';
-                const pexelsApiKey = await figma.clientStorage.getAsync(SETTINGS_KEYS.PEXELS_API_KEY) || '';
-                const language = await figma.clientStorage.getAsync(SETTINGS_KEYS.UI_LANGUAGE) || 'en';
-                const lightMode = await figma.clientStorage.getAsync(SETTINGS_KEYS.LIGHT_MODE) === true;
-                const uiScale = normalizeUiScale(await figma.clientStorage.getAsync(SETTINGS_KEYS.UI_SCALE));
-                const replyTemplates = await figma.clientStorage.getAsync(SETTINGS_KEYS.REPLY_TEMPLATES) || [];
-                const hiddenPromptCommentsByFile = await figma.clientStorage.getAsync(SETTINGS_KEYS.HIDDEN_PROMPT_COMMENTS) || {};
-                const bookmarkedPromptCommentsByFile = await figma.clientStorage.getAsync(SETTINGS_KEYS.BOOKMARKED_PROMPT_COMMENTS) || {};
-                const lastChatId = await figma.clientStorage.getAsync(SETTINGS_KEYS.LAST_CHAT_ID) || null;
-                const lastCommandsCategory = await figma.clientStorage.getAsync(SETTINGS_KEYS.LAST_COMMANDS_CATEGORY) || null;
-                const maximizedPromptDrawerData = await figma.clientStorage.getAsync(SETTINGS_KEYS.MAXIMIZED_PROMPT_DRAWER_DATA) || null;
-                const promptHistory = await figma.clientStorage.getAsync(SETTINGS_KEYS.PROMPT_HISTORY) || {};
+                const customTones = stored.get(SETTINGS_KEYS.CUSTOM_TONES) || [];
+                const customImagePresets = stored.get(SETTINGS_KEYS.CUSTOM_IMAGE_PRESETS) || [];
+                const customReStylePresets = stored.get(SETTINGS_KEYS.CUSTOM_RE_STYLE_PRESETS) || [];
+                const customSmartRenamePresets = stored.get(SETTINGS_KEYS.CUSTOM_SMART_RENAME_PRESETS) || [];
+                const customStyleCategories = stored.get(SETTINGS_KEYS.CUSTOM_STYLE_CATEGORIES) || [];
+                const customQuickActions = sanitizeCustomQuickActions(stored.get(SETTINGS_KEYS.CUSTOM_QUICK_ACTIONS) || []);
+                const enabledModels = stored.get(SETTINGS_KEYS.ENABLED_MODELS) || null;
+                const figmaPersonalToken = stored.get(SETTINGS_KEYS.FIGMA_PERSONAL_TOKEN) || '';
+                const quiverApiKey = stored.get(SETTINGS_KEYS.QUIVER_API_KEY) || '';
+                const unsplashApiKey = stored.get(SETTINGS_KEYS.UNSPLASH_API_KEY) || '';
+                const pixabayApiKey = stored.get(SETTINGS_KEYS.PIXABAY_API_KEY) || '';
+                const pexelsApiKey = stored.get(SETTINGS_KEYS.PEXELS_API_KEY) || '';
+                const language = stored.get(SETTINGS_KEYS.UI_LANGUAGE) || 'en';
+                // null = never chosen, so the UI follows Figma's own theme.
+                const storedLightMode = stored.get(SETTINGS_KEYS.LIGHT_MODE);
+                const lightMode = typeof storedLightMode === 'boolean' ? storedLightMode : null;
+                const uiScale = normalizeUiScale(stored.get(SETTINGS_KEYS.UI_SCALE));
+                const replyTemplates = stored.get(SETTINGS_KEYS.REPLY_TEMPLATES) || [];
+                const hiddenPromptCommentsByFile = stored.get(SETTINGS_KEYS.HIDDEN_PROMPT_COMMENTS) || {};
+                const bookmarkedPromptCommentsByFile = stored.get(SETTINGS_KEYS.BOOKMARKED_PROMPT_COMMENTS) || {};
+                const lastChatId = stored.get(SETTINGS_KEYS.LAST_CHAT_ID) || null;
+                const lastCommandsCategory = stored.get(SETTINGS_KEYS.LAST_COMMANDS_CATEGORY) || null;
+                const maximizedPromptDrawerData = stored.get(SETTINGS_KEYS.MAXIMIZED_PROMPT_DRAWER_DATA) || null;
+                const promptHistory = stored.get(SETTINGS_KEYS.PROMPT_HISTORY) || {};
+                await Promise.all(RETIRED_STORAGE_KEYS.map((key) => figma.clientStorage.deleteAsync(key).catch(() => undefined)));
                 figma.ui.postMessage({
                     type: 'settings-loaded',
-                    data: { provider, aiOffMode, geminiApiKey, geminiModel, openaiApiKey, openaiModel, ollamaBaseUrl, ollamaModel, ollamaApiKey, ollamaShowLocalModelsInAssistantMenu, anthropicApiKey, anthropicModel, cssFormat, selectionSizeLimit, auditSettings, auditPresets, chatArchives, customTones, customImagePresets, customReStylePresets, customSmartRenamePresets, customStyleCategories, customQuickActions, enabledModels, figmaPersonalToken, quiverApiKey, unsplashApiKey, pixabayApiKey, pexelsApiKey, language, lightMode, uiScale, promptHistory, replyTemplates, hiddenPromptCommentsByFile, bookmarkedPromptCommentsByFile, lastChatId, lastCommandsCategory, maximizedPromptDrawerData },
+                    data: { provider, aiOffMode, geminiApiKey, geminiModel, openaiApiKey, openaiModel, ollamaBaseUrl, ollamaModel, ollamaApiKey, ollamaShowLocalModelsInAssistantMenu, cssFormat, selectionSizeLimit, auditSettings, auditPresets, chatArchives, customTones, customImagePresets, customReStylePresets, customSmartRenamePresets, customStyleCategories, customQuickActions, enabledModels, figmaPersonalToken, quiverApiKey, unsplashApiKey, pixabayApiKey, pexelsApiKey, language, lightMode, uiScale, promptHistory, replyTemplates, hiddenPromptCommentsByFile, bookmarkedPromptCommentsByFile, lastChatId, lastCommandsCategory, maximizedPromptDrawerData },
                     archivesSize: archivesSize
                 });
             }
@@ -9960,7 +10787,7 @@ figma.ui.onmessage = async (msg) => {
                 console.error('Failed to load settings:', error);
                 figma.ui.postMessage({
                     type: 'settings-loaded',
-                    data: { provider: 'gemini', aiOffMode: false, geminiApiKey: '', geminiModel: 'gemini-3-flash-preview', openaiApiKey: '', openaiModel: 'gpt-5', ollamaBaseUrl: 'http://localhost:11434/v1', ollamaModel: 'llama3.2', ollamaApiKey: '', ollamaShowLocalModelsInAssistantMenu: true, anthropicApiKey: '', anthropicModel: 'claude-sonnet-4-20250514', cssFormat: 'classes', selectionSizeLimit: 200, auditSettings: null, auditPresets: {}, chatArchives: [], customTones: [], customImagePresets: [], customReStylePresets: [], customSmartRenamePresets: [], customStyleCategories: [], customQuickActions: [], enabledModels: null, figmaPersonalToken: '', quiverApiKey: '', language: 'en', uiScale: 100 }
+                    data: { provider: 'gemini', aiOffMode: false, geminiApiKey: '', geminiModel: 'gemini-3-flash-preview', openaiApiKey: '', openaiModel: 'gpt-5', ollamaBaseUrl: 'http://localhost:11434/v1', ollamaModel: 'llama3.2', ollamaApiKey: '', ollamaShowLocalModelsInAssistantMenu: true, cssFormat: 'classes', selectionSizeLimit: 200, auditSettings: null, auditPresets: {}, chatArchives: [], customTones: [], customImagePresets: [], customReStylePresets: [], customSmartRenamePresets: [], customStyleCategories: [], customQuickActions: [], enabledModels: null, figmaPersonalToken: '', quiverApiKey: '', language: 'en', uiScale: 100 }
                 });
             }
             break;
@@ -10158,7 +10985,7 @@ figma.ui.onmessage = async (msg) => {
                     figma.ui.postMessage({ type: 'error', message: 'No settings provided' });
                     return;
                 }
-                const { provider, aiOffMode, geminiApiKey, geminiModel, openaiApiKey, openaiModel, ollamaBaseUrl, ollamaModel, ollamaApiKey, ollamaShowLocalModelsInAssistantMenu, anthropicApiKey, anthropicModel, cssFormat, selectionSizeLimit, enabledModels, figmaPersonalToken, quiverApiKey, unsplashApiKey, pixabayApiKey, pexelsApiKey, language, lightMode, uiScale } = msg.settings;
+                const { provider, aiOffMode, geminiApiKey, geminiModel, openaiApiKey, openaiModel, ollamaBaseUrl, ollamaModel, ollamaApiKey, ollamaShowLocalModelsInAssistantMenu, cssFormat, selectionSizeLimit, enabledModels, figmaPersonalToken, quiverApiKey, unsplashApiKey, pixabayApiKey, pexelsApiKey, language, lightMode, uiScale } = msg.settings;
                 await figma.clientStorage.setAsync(SETTINGS_KEYS.PROVIDER, provider || 'gemini');
                 await figma.clientStorage.setAsync(SETTINGS_KEYS.AI_OFF_MODE, aiOffMode === true);
                 await figma.clientStorage.setAsync(SETTINGS_KEYS.GEMINI_API_KEY, geminiApiKey || '');
@@ -10170,8 +10997,6 @@ figma.ui.onmessage = async (msg) => {
                 await figma.clientStorage.setAsync(SETTINGS_KEYS.OLLAMA_MODEL, ollamaModel || 'llama3.2');
                 await figma.clientStorage.setAsync(SETTINGS_KEYS.OLLAMA_API_KEY, ollamaApiKey || '');
                 await figma.clientStorage.setAsync(SETTINGS_KEYS.OLLAMA_SHOW_LOCAL_MODELS_IN_ASSISTANT_MENU, ollamaShowLocalModelsInAssistantMenu !== false);
-                await figma.clientStorage.setAsync(SETTINGS_KEYS.ANTHROPIC_API_KEY, anthropicApiKey || '');
-                await figma.clientStorage.setAsync(SETTINGS_KEYS.ANTHROPIC_MODEL, anthropicModel || 'claude-sonnet-4-20250514');
                 await figma.clientStorage.setAsync(SETTINGS_KEYS.CSS_FORMAT, cssFormat || 'classes');
                 await figma.clientStorage.setAsync(SETTINGS_KEYS.SELECTION_SIZE_LIMIT, selectionSizeLimit || 200);
                 await figma.clientStorage.setAsync(SETTINGS_KEYS.ENABLED_MODELS, enabledModels || null);
@@ -10181,7 +11006,7 @@ figma.ui.onmessage = async (msg) => {
                 await figma.clientStorage.setAsync(SETTINGS_KEYS.PIXABAY_API_KEY, pixabayApiKey || '');
                 await figma.clientStorage.setAsync(SETTINGS_KEYS.PEXELS_API_KEY, pexelsApiKey || '');
                 await figma.clientStorage.setAsync(SETTINGS_KEYS.UI_LANGUAGE, language || 'en');
-                await figma.clientStorage.setAsync(SETTINGS_KEYS.LIGHT_MODE, lightMode === true);
+                await figma.clientStorage.setAsync(SETTINGS_KEYS.LIGHT_MODE, typeof lightMode === 'boolean' ? lightMode : null);
                 await figma.clientStorage.setAsync(SETTINGS_KEYS.UI_SCALE, normalizeUiScale(uiScale));
                 figma.ui.postMessage({ type: 'settings-saved' });
             }
@@ -10328,9 +11153,7 @@ figma.ui.onmessage = async (msg) => {
                     break;
                 }
                 const streamPayload = Object.assign(Object.assign({}, payload), { stream: true });
-                const quiverUrl = `https://api.quiver.ai${endpoint}`;
-                const proxiedUrl = 'https://corsproxy.io/?url=' + encodeURIComponent(quiverUrl);
-                const response = await fetch(proxiedUrl, {
+                const response = await fetch(`https://api.quiver.ai${endpoint}`, {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json',
@@ -10433,9 +11256,6 @@ figma.ui.onmessage = async (msg) => {
                     case 'ollama':
                         await figma.clientStorage.setAsync(SETTINGS_KEYS.OLLAMA_MODEL, modelId);
                         break;
-                    case 'anthropic':
-                        await figma.clientStorage.setAsync(SETTINGS_KEYS.ANTHROPIC_MODEL, modelId);
-                        break;
                 }
             }
             catch (error) {
@@ -10451,16 +11271,6 @@ figma.ui.onmessage = async (msg) => {
             }
             catch (error) {
                 console.error('Failed to save prompt history:', error);
-            }
-            break;
-        }
-        case 'save-reply-templates': {
-            try {
-                const templates = Array.isArray(msg.templates) ? msg.templates : [];
-                await figma.clientStorage.setAsync(SETTINGS_KEYS.REPLY_TEMPLATES, templates);
-            }
-            catch (error) {
-                console.error('Failed to save reply templates:', error);
             }
             break;
         }
@@ -10653,7 +11463,7 @@ figma.ui.onmessage = async (msg) => {
                 }
                 const stickies = [];
                 for (const page of figma.root.children) {
-                    const pageStickies = page.findAll((node) => node.type === 'STICKY' && isEffectivelyVisible(node));
+                    const pageStickies = page.findAllWithCriteria({ types: ['STICKY'] }).filter(isEffectivelyVisible);
                     for (const sticky of pageStickies) {
                         const solidFill = Array.isArray(sticky.fills)
                             ? sticky.fills.find((fill) => fill.type === 'SOLID')
@@ -10995,8 +11805,14 @@ figma.ui.onmessage = async (msg) => {
                 figma.ui.postMessage({ type: 'error', message: 'Please select at least one element' });
                 return;
             }
-            const css = await generateCSS(selection, msg.cssFormat || 'classes');
-            figma.ui.postMessage({ type: 'css-result', data: css });
+            try {
+                const css = await generateCSS(selection, msg.cssFormat || 'classes');
+                figma.ui.postMessage({ type: 'css-result', data: css });
+            }
+            catch (error) {
+                console.error('Failed to generate CSS:', error);
+                figma.ui.postMessage({ type: 'error', message: 'Failed to generate CSS for this selection' });
+            }
             break;
         }
         case 'get-svg': {
@@ -11005,19 +11821,14 @@ figma.ui.onmessage = async (msg) => {
                 return;
             }
             try {
-                const svgPromises = selection.map(async (node) => {
-                    if ('exportAsync' in node) {
-                        const svg = await node.exportAsync({ format: 'SVG_STRING' });
-                        return {
-                            name: node.name,
-                            svg,
-                            layerNames: collectSvgLayerNames(node)
-                        };
-                    }
-                    return null;
-                });
-                const svgs = await Promise.all(svgPromises);
-                figma.ui.postMessage({ type: 'svg-result', data: svgs.filter(Boolean) });
+                const svgs = [];
+                for (const node of selection) {
+                    if (!('exportAsync' in node))
+                        continue;
+                    const svg = await node.exportAsync({ format: 'SVG_STRING' });
+                    svgs.push({ name: node.name, svg, layerNames: collectSvgLayerNames(node) });
+                }
+                figma.ui.postMessage({ type: 'svg-result', data: svgs });
             }
             catch (error) {
                 figma.ui.postMessage({ type: 'error', message: 'Failed to export SVG' });
@@ -11030,15 +11841,13 @@ figma.ui.onmessage = async (msg) => {
                 return;
             }
             try {
-                const pngPromises = selection.map(async (node) => {
-                    if ('exportAsync' in node) {
-                        const png = await node.exportAsync({ format: 'PNG', constraint: { type: 'SCALE', value: 2 } });
-                        return { name: node.name, data: Array.from(png) };
-                    }
-                    return null;
-                });
-                const pngs = await Promise.all(pngPromises);
-                figma.ui.postMessage({ type: 'png-result', data: pngs.filter(p => p) });
+                const pngs = [];
+                for (const node of selection) {
+                    if (!('exportAsync' in node))
+                        continue;
+                    pngs.push({ name: node.name, data: await exportPngBytes(node, 2) });
+                }
+                figma.ui.postMessage({ type: 'png-result', data: pngs });
             }
             catch (error) {
                 figma.ui.postMessage({ type: 'error', message: 'Failed to export PNG' });
@@ -11055,7 +11864,7 @@ figma.ui.onmessage = async (msg) => {
             const isFallbackExport = fieldKey === 'selection-fallback';
             const exportScale = isFallbackExport ? 1 : 2;
             try {
-                let pngs = [];
+                const pngs = [];
                 // Filter selection to only top-level nodes to avoid parent-child grouping issues
                 const topLevelSelection = getTopLevelSelection(selection);
                 if (mode === 'whole') {
@@ -11065,90 +11874,22 @@ figma.ui.onmessage = async (msg) => {
                     if (topLevelSelection.length === 1 && !commentMarker) {
                         const node = topLevelSelection[0];
                         if ('exportAsync' in node) {
-                            const png = await node.exportAsync({ format: 'PNG', constraint: { type: 'SCALE', value: exportScale } });
-                            pngs.push({ name: 'Selection', data: Array.from(png) });
+                            pngs.push({ name: 'Selection', data: await exportPngBytes(node, exportScale) });
                         }
                     }
-                    // Strategy 2: Multiple nodes with same parent - use temporary grouping (faster than cloning)
-                    // Exception: If we have a comment marker, we MUST use clone method
-                    else if (topLevelSelection.length > 1 && !commentMarker &&
-                        topLevelSelection.every(n => n.parent === topLevelSelection[0].parent) &&
-                        ((_g = topLevelSelection[0].parent) === null || _g === void 0 ? void 0 : _g.type) !== 'INSTANCE') {
-                        const parent = topLevelSelection[0].parent;
-                        if (parent && 'children' in parent && 'insertChild' in parent) {
-                            // Store original indices and nodes for accurate restoration
-                            const nodePositions = topLevelSelection.map(node => ({
-                                node: node,
-                                index: parent.children.indexOf(node)
-                            }));
-                            // Sort by index ascending to ensure stable restoration
-                            nodePositions.sort((a, b) => a.index - b.index);
-                            let tempGroup = null;
-                            try {
-                                // Group temporarily - this moves nodes but doesn't clone
-                                tempGroup = figma.group([...topLevelSelection], parent);
-                                const png = await tempGroup.exportAsync({ format: 'PNG', constraint: { type: 'SCALE', value: exportScale } });
-                                pngs.push({ name: 'Selection', data: Array.from(png) });
-                                // Success - the try block naturally cleans up via finally
-                            }
-                            catch (groupError) {
-                                // Fallback to clone method if grouping fails
-                                console.warn('Grouping export failed, falling back to clone method:', groupError);
-                                // Clear any partial results to avoid duplicate images
-                                pngs.length = 0;
-                                await exportWithCloneMethod(topLevelSelection, exportScale, pngs, commentMarker);
-                            }
-                            finally {
-                                if (tempGroup && !tempGroup.removed) {
-                                    try {
-                                        for (const pos of nodePositions) {
-                                            if (!pos.node.removed) {
-                                                try {
-                                                    parent.insertChild(pos.index, pos.node);
-                                                }
-                                                catch (e) { }
-                                            }
-                                        }
-                                        if (!tempGroup.removed) {
-                                            if (tempGroup.children.length === 0) {
-                                                tempGroup.remove();
-                                            }
-                                            else {
-                                                figma.ungroup(tempGroup);
-                                            }
-                                        }
-                                    }
-                                    catch (e) {
-                                        if (!tempGroup.removed) {
-                                            try {
-                                                figma.ungroup(tempGroup);
-                                            }
-                                            catch (err) { }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        else {
-                            await exportWithCloneMethod(topLevelSelection, exportScale, pngs, commentMarker);
-                        }
-                    }
-                    // Strategy 3: Multiple nodes with different parents OR Comment Marker present - use clone method
+                    // Strategy 2: several nodes, or a comment marker - copy into a temporary frame so the
+                    // originals (and any auto layout around them) are never moved
                     else {
                         await exportWithCloneMethod(topLevelSelection, exportScale, pngs, commentMarker);
                     }
                 }
                 else {
                     // Export each item separately
-                    const pngPromises = selection.map(async (node) => {
-                        if ('exportAsync' in node) {
-                            const png = await node.exportAsync({ format: 'PNG', constraint: { type: 'SCALE', value: exportScale } });
-                            return { name: node.name, data: Array.from(png) };
-                        }
-                        return null;
-                    });
-                    const results = await Promise.all(pngPromises);
-                    pngs = results.filter((p) => p !== null);
+                    for (const node of selection) {
+                        if (!('exportAsync' in node))
+                            continue;
+                        pngs.push({ name: node.name, data: await exportPngBytes(node, exportScale) });
+                    }
                 }
                 figma.ui.postMessage({
                     type: 'figma-images-result',
@@ -11169,25 +11910,16 @@ figma.ui.onmessage = async (msg) => {
             }
             try {
                 const topLevelSelection = getTopLevelSelection(selection);
-                const images = await Promise.all(topLevelSelection.map(async (node) => {
+                const exported = [];
+                for (const node of topLevelSelection) {
                     if (!('exportAsync' in node))
-                        return null;
-                    const png = await node.exportAsync({ format: 'PNG', constraint: { type: 'SCALE', value: 2 } });
+                        continue;
                     const width = 'width' in node ? Math.round(node.width) : 0;
                     const height = 'height' in node ? Math.round(node.height) : 0;
                     const x = 'x' in node ? Math.round(node.x) : 0;
                     const y = 'y' in node ? Math.round(node.y) : 0;
-                    return {
-                        id: node.id,
-                        name: node.name,
-                        data: Array.from(png),
-                        width,
-                        height,
-                        x,
-                        y,
-                    };
-                }));
-                const exported = images.filter((item) => item !== null);
+                    exported.push({ id: node.id, name: node.name, data: await exportPngBytes(node, 2), width, height, x, y });
+                }
                 if (exported.length === 0) {
                     figma.ui.postMessage({ type: 'ascii-source-images-result', images: [] });
                     return;
@@ -11913,100 +12645,38 @@ figma.ui.onmessage = async (msg) => {
         }
         case 'local-verticalize-text': {
             try {
+                // Put the real layers back before converting them.
+                clearVerticalTextCanvasPreview();
                 if (selection.length === 0) {
                     figma.ui.postMessage({ type: 'error', message: 'Verticalize text failed: Please select at least one text layer.' });
                     break;
                 }
-                const reqHeightPx = typeof msg.heightPx === 'number' ? msg.heightPx : 0;
-                const reqColumnTextCount = typeof msg.columnTextCount === 'number' ? msg.columnTextCount : 0;
-                const reqUseVerticalColumns = msg.useVerticalColumns === true;
-                const reqVerticalColumns = typeof msg.verticalColumns === 'number' ? msg.verticalColumns : 0;
-                const rawLh = msg.lineHeightPx;
-                let parsedReqLineHeightPx = 0;
-                if (typeof rawLh === 'number' && Number.isFinite(rawLh) && rawLh > 0) {
-                    parsedReqLineHeightPx = rawLh;
-                }
-                else if (rawLh != null && String(rawLh).trim() !== '') {
-                    const p = parseFloat(String(rawLh));
-                    if (Number.isFinite(p) && p > 0)
-                        parsedReqLineHeightPx = p;
-                }
-                const reqKeepManualLineBreaks = msg.keepManualLineBreaks !== false;
-                const reqKeepCurrentFontStyle = msg.keepCurrentFontStyle === true;
-                const reqUnicodeVerticalPunctuation = msg.unicodeVerticalPunctuation === true;
+                const req = parseVerticalTextRequest(msg);
+                const reqKeepCurrentFontStyle = req.keepCurrentFontStyle;
                 let updated = 0;
                 let skipped = 0;
                 let failed = 0;
                 for (const node of selection) {
-                    let textNode = null;
-                    let wrapperNode = null;
-                    let isRerun = false;
-                    let inferredTarget = null;
-                    if (node.type === 'FRAME' && node.getPluginData('fgVerticalText') === 'true') {
-                        // Could be the outer wrapper or a column frame
-                        if (node.getPluginData('fgVerticalTextColFrame') === 'true') {
-                            // Column frame selected — find its text child and the outer wrapper
-                            const tn = node.children.find(c => c.type === 'TEXT');
-                            if (tn)
-                                textNode = tn;
-                            const outer = node.parent;
-                            if (outer && outer.type === 'FRAME' && outer.getPluginData('fgVerticalText') === 'true') {
-                                wrapperNode = outer;
-                            }
-                            isRerun = true;
-                        }
-                        else {
-                            // Outer wrapper selected — find the original text node inside column frames
-                            wrapperNode = node;
-                            for (const child of wrapperNode.children) {
-                                if (child.type === 'FRAME' && child.getPluginData('fgVerticalTextColFrame') === 'true') {
-                                    const tn = child.children.find(c => c.type === 'TEXT' && c.getPluginData('fgVerticalText') === 'true' && c.getPluginData('fgVerticalTextExtra') !== 'true');
-                                    if (tn) {
-                                        textNode = tn;
-                                        break;
-                                    }
-                                }
-                                // Backward compat: direct text child
-                                if (child.type === 'TEXT' && child.getPluginData('fgVerticalText') === 'true') {
-                                    textNode = child;
-                                    break;
-                                }
-                            }
-                            isRerun = true;
-                        }
-                    }
-                    else if (node.type === 'TEXT' && node.getPluginData('fgVerticalText') === 'true') {
-                        textNode = node;
-                        isRerun = true;
-                        // Walk up: parent could be column frame → outer wrapper
-                        let p = node.parent;
-                        if (p && p.type === 'FRAME' && p.getPluginData('fgVerticalTextColFrame') === 'true') {
-                            p = p.parent;
-                        }
-                        if (p && p.type === 'FRAME' && p.getPluginData('fgVerticalText') === 'true') {
-                            wrapperNode = p;
-                        }
-                    }
-                    else if (node.type === 'TEXT') {
-                        textNode = node;
-                    }
-                    else {
-                        inferredTarget = getInferredVerticalTextTarget(node);
-                        if (inferredTarget) {
-                            textNode = inferredTarget.textNode;
-                            wrapperNode = inferredTarget.wrapperNode;
-                            isRerun = true;
-                        }
-                    }
-                    if (!textNode) {
+                    const target = resolveVerticalTextSelectionTarget(node);
+                    if (!target) {
                         skipped++;
                         continue;
                     }
+                    const { textNode, isRerun, inferredTarget } = target;
+                    let wrapperNode = target.wrapperNode;
                     let styleTemplateNode = null;
                     try {
                         await loadAllFontsForTextNode(textNode);
-                        const baseFontSize = typeof textNode.fontSize === 'number' ? textNode.fontSize : 16;
-                        const baseFontName = typeof textNode.fontName !== 'symbol' ? textNode.fontName : { family: "Inter", style: "Regular" };
+                        // --- Get source text ---
+                        const sourceText = getVerticalTextSourceText(target, req);
+                        const totalCharCount = countCodePoints(sourceText.replace(/\r/g, '').replace(/\n/g, ''));
+                        if (totalCharCount > VERTICAL_TEXT_MAX_FLAT_CODEPOINTS) {
+                            console.warn('local-verticalize-text: source text too long, skipping', textNode.id);
+                            failed++;
+                            continue;
+                        }
+                        const baseFontSize = getVerticalTextBaseFontSize(textNode);
+                        const baseFontName = getVerticalTextBaseFontName(textNode);
                         let baseFills = textNode.fills;
                         if (typeof baseFills === 'symbol')
                             baseFills = [{ type: 'SOLID', color: { r: 0, g: 0, b: 0 } }];
@@ -12015,299 +12685,34 @@ figma.ui.onmessage = async (msg) => {
                         if (styleTemplateNode) {
                             styleTemplateNode.visible = false;
                         }
-                        // Horizontal line metrics for column side padding (only before first conversion — rerun already has vertical lh on node)
-                        let originalLineHeight = baseFontSize * 1.2;
+                        // Size the columns are set in; soft wraps are still measured at the current size,
+                        // so the rows (and therefore columns) match what the horizontal layout shows now.
+                        const targetFontSize = req.fontSizePx > 0 ? req.fontSizePx : baseFontSize;
+                        // Horizontal line metrics for column side padding — read before the text is restyled
+                        const colPadding = getVerticalTextColumnPadding(textNode, isRerun, req.fontSizePx);
+                        // Remember the horizontal layout once, so "Reset to horizontal" can put it back.
                         if (!isRerun) {
-                            if (typeof textNode.lineHeight !== 'symbol' && textNode.lineHeight.unit === 'PIXELS') {
-                                originalLineHeight = textNode.lineHeight.value;
-                            }
-                            else if (typeof textNode.lineHeight !== 'symbol' && textNode.lineHeight.unit === 'PERCENT') {
-                                originalLineHeight = baseFontSize * (textNode.lineHeight.value / 100);
-                            }
+                            textNode.setPluginData(VERTICAL_TEXT_HORIZONTAL_STYLE_KEY, JSON.stringify(captureVerticalTextHorizontalStyle(textNode)));
                         }
-                        // --- Get source text ---
-                        let sourceText;
-                        if (isRerun) {
-                            const stored = textNode.getPluginData('fgVerticalTextOriginalContent')
-                                || (wrapperNode ? wrapperNode.getPluginData('fgVerticalTextOriginalContent') : '');
-                            sourceText = stored || (inferredTarget === null || inferredTarget === void 0 ? void 0 : inferredTarget.sourceText) || textNode.characters;
-                        }
-                        else {
-                            sourceText = textNode.characters;
-                        }
-                        if (reqUnicodeVerticalPunctuation) {
-                            sourceText = applyUnicodeVerticalPresentationForms(sourceText);
-                        }
-                        const normalizedSourceText = sourceText.replace(/\r/g, '');
-                        const flatNoNewline = normalizedSourceText.replace(/\n/g, '');
-                        const totalCharCount = countCodePoints(flatNoNewline);
-                        if (totalCharCount > VERTICAL_TEXT_MAX_FLAT_CODEPOINTS) {
-                            console.warn('local-verticalize-text: source text too long, skipping', textNode.id);
-                            failed++;
-                            continue;
-                        }
-                        // Determine wrapping width from the *original* text layout (before verticalization)
-                        let maxLineWidth = Infinity;
-                        if (!isRerun) {
-                            const autoResizeMode = textNode.textAutoResize || 'NONE';
-                            if (autoResizeMode === 'HEIGHT' || autoResizeMode === 'NONE') {
-                                maxLineWidth = textNode.width;
-                            }
-                        }
+                        // Rows of the *original* horizontal layout (manual breaks + soft wraps)
+                        const maxLineWidth = getVerticalTextWrapWidth(textNode, isRerun);
                         const useFastLineSplit = maxLineWidth !== Infinity && sourceText.length > VERTICAL_TEXT_WRAP_SIMULATION_MAX_LENGTH;
-                        let lineTexts;
-                        if (reqKeepManualLineBreaks && useFastLineSplit) {
-                            const parts = normalizedSourceText.split('\n');
-                            lineTexts = parts.length > 0 ? parts : [''];
-                        }
-                        else if (reqKeepManualLineBreaks && !useFastLineSplit) {
+                        if (!useFastLineSplit) {
+                            // Also covers the Inter fallback used for extra columns when the layer mixes fonts.
                             await smartLoadFont(baseFontName);
-                            const measurementNode = figma.createText();
-                            measurementNode.visible = false;
-                            measurementNode.fontName = baseFontName;
-                            measurementNode.fontSize = baseFontSize;
-                            if (typeof textNode.letterSpacing !== 'symbol') {
-                                measurementNode.letterSpacing = textNode.letterSpacing;
-                            }
-                            try {
-                                figma.currentPage.appendChild(measurementNode);
-                                const measureWidth = (text) => {
-                                    measurementNode.characters = text || '';
-                                    return measurementNode.width;
-                                };
-                                const wrapTolerance = 0.5;
-                                lineTexts = [];
-                                const paragraphs = normalizedSourceText.split('\n');
-                                for (const para of paragraphs) {
-                                    const segLines = [''];
-                                    let lineIdx = 0;
-                                    for (const ch of para) {
-                                        if (maxLineWidth !== Infinity) {
-                                            const prospectiveText = segLines[lineIdx] + ch;
-                                            const prospectiveWidth = measureWidth(prospectiveText);
-                                            if (prospectiveWidth > maxLineWidth + wrapTolerance && segLines[lineIdx].length > 0) {
-                                                lineIdx++;
-                                                segLines[lineIdx] = ch;
-                                            }
-                                            else {
-                                                segLines[lineIdx] = prospectiveText;
-                                            }
-                                        }
-                                        else {
-                                            segLines[0] = (segLines[0] || '') + ch;
-                                        }
-                                    }
-                                    for (const sl of segLines) {
-                                        lineTexts.push(sl);
-                                    }
-                                }
-                                if (lineTexts.length === 0)
-                                    lineTexts = [''];
-                            }
-                            finally {
-                                if (!measurementNode.removed)
-                                    measurementNode.remove();
-                            }
                         }
-                        else if (useFastLineSplit) {
-                            const parts = sourceText.replace(/\r/g, '').split('\n');
-                            lineTexts = parts.length > 0 ? parts : [''];
-                        }
-                        else {
-                            await smartLoadFont(baseFontName);
-                            const measurementNode = figma.createText();
-                            measurementNode.visible = false;
-                            measurementNode.fontName = baseFontName;
-                            measurementNode.fontSize = baseFontSize;
-                            if (typeof textNode.letterSpacing !== 'symbol') {
-                                measurementNode.letterSpacing = textNode.letterSpacing;
-                            }
-                            try {
-                                figma.currentPage.appendChild(measurementNode);
-                                const measureWidth = (text) => {
-                                    measurementNode.characters = text || '';
-                                    return measurementNode.width;
-                                };
-                                lineTexts = [''];
-                                let lineIdx = 0;
-                                const wrapTolerance = 0.5;
-                                for (const ch of sourceText) {
-                                    if (ch === '\n') {
-                                        lineIdx++;
-                                        lineTexts[lineIdx] = '';
-                                        continue;
-                                    }
-                                    if (ch === '\r')
-                                        continue;
-                                    if (maxLineWidth !== Infinity) {
-                                        const prospectiveText = lineTexts[lineIdx] + ch;
-                                        const prospectiveWidth = measureWidth(prospectiveText);
-                                        if (prospectiveWidth > maxLineWidth + wrapTolerance && lineTexts[lineIdx].length > 0) {
-                                            lineIdx++;
-                                            lineTexts[lineIdx] = ch;
-                                        }
-                                        else {
-                                            lineTexts[lineIdx] = prospectiveText;
-                                        }
-                                    }
-                                    else {
-                                        lineTexts[lineIdx] = (lineTexts[lineIdx] || '') + ch;
-                                    }
-                                }
-                            }
-                            finally {
-                                if (!measurementNode.removed)
-                                    measurementNode.remove();
-                            }
-                        }
-                        const sourceRowCount = lineTexts.length;
-                        const sourceRowLengths = lineTexts.map(line => countCodePoints(line || ''));
-                        const sourceMaxRowLength = sourceRowLengths.length > 0 ? Math.max(...sourceRowLengths, 1) : 1;
-                        // --- Resolve effective line height: explicit UI px, else font-size default (not Figma/stored leading) ---
-                        const currentLineHeightPx = baseLineHeight
-                            ? (baseLineHeight.unit === 'PIXELS'
-                                ? baseLineHeight.value
-                                : baseLineHeight.unit === 'PERCENT'
-                                    ? Math.round(baseFontSize * (baseLineHeight.value / 100) * 100) / 100
-                                    : 0)
-                            : 0;
-                        const effectiveLineHeight = reqKeepCurrentFontStyle && currentLineHeightPx > 0
-                            ? currentLineHeightPx
-                            : (parsedReqLineHeightPx > 0
-                                ? parsedReqLineHeightPx
-                                : Math.round(baseFontSize * VERTICAL_TEXT_DEFAULT_LINE_HEIGHT_FACTOR * 100) / 100);
-                        let effectiveColumnTextCount = 0;
-                        let effectiveVerticalColumns = 0;
-                        if (reqUseVerticalColumns) {
-                            effectiveVerticalColumns = reqVerticalColumns > 0 ? reqVerticalColumns : Math.max(1, sourceRowCount);
-                            if (totalCharCount > 0) {
-                                effectiveColumnTextCount = Math.max(1, Math.ceil(totalCharCount / effectiveVerticalColumns));
-                            }
-                            else {
-                                effectiveColumnTextCount = Math.max(1, sourceMaxRowLength);
-                            }
-                        }
-                        else {
-                            effectiveColumnTextCount = reqColumnTextCount > 0
-                                ? reqColumnTextCount
-                                : (reqHeightPx > 0 && effectiveLineHeight > 0
-                                    ? Math.max(1, Math.ceil(reqHeightPx / effectiveLineHeight))
-                                    : Math.max(1, sourceMaxRowLength));
-                            if (reqVerticalColumns > 0) {
-                                effectiveVerticalColumns = reqVerticalColumns;
-                            }
-                            else if (totalCharCount > 0) {
-                                effectiveVerticalColumns = Math.max(1, Math.ceil(totalCharCount / effectiveColumnTextCount));
-                            }
-                            else {
-                                effectiveVerticalColumns = Math.max(1, sourceRowCount);
-                            }
-                        }
-                        if (totalCharCount > 0 && effectiveColumnTextCount > 0) {
-                            const neededColumns = Math.ceil(totalCharCount / effectiveColumnTextCount);
-                            effectiveVerticalColumns = Math.max(effectiveVerticalColumns, neededColumns);
-                        }
-                        if (effectiveVerticalColumns > VERTICAL_TEXT_MAX_COLUMNS) {
-                            effectiveVerticalColumns = VERTICAL_TEXT_MAX_COLUMNS;
-                            if (totalCharCount > 0) {
-                                effectiveColumnTextCount = Math.max(effectiveColumnTextCount, Math.ceil(totalCharCount / VERTICAL_TEXT_MAX_COLUMNS));
-                            }
-                        }
-                        const effectiveHeight = effectiveColumnTextCount * effectiveLineHeight;
-                        const splitTextIntoColumns = (text, maxCharsPerColumn, verticalColumns) => {
-                            const normalizedText = (text || '').replace(/\r/g, '');
-                            const manualSegments = normalizedText
-                                .split('\n')
-                                .map(segment => segment || '');
-                            if (manualSegments.length === verticalColumns && manualSegments.every(segment => countCodePoints(segment) <= maxCharsPerColumn)) {
-                                return manualSegments;
-                            }
-                            const flat = normalizedText.replace(/\n/g, '');
-                            const charChunks = [];
-                            let charCursor = 0;
-                            for (let c = 0; c < verticalColumns; c++) {
-                                const remainingChars = totalCharCount - charCursor;
-                                if (remainingChars <= 0) {
-                                    charChunks.push('');
-                                    continue;
-                                }
-                                const chunkSize = Math.min(maxCharsPerColumn, remainingChars);
-                                charChunks.push(sliceCodePoints(flat, charCursor, chunkSize));
-                                charCursor += chunkSize;
-                            }
-                            return charChunks;
-                        };
-                        // --- Build columns from source rows ---
-                        const useExplicitDrawerLimits = reqUseVerticalColumns || reqColumnTextCount > 0 || reqHeightPx > 0 || reqVerticalColumns > 0;
-                        const useFlatteningColumnSplit = useExplicitDrawerLimits && !reqKeepManualLineBreaks;
-                        const useManualBreakWithExplicitLimits = useExplicitDrawerLimits && reqKeepManualLineBreaks;
-                        let columns = [];
-                        if (useFlatteningColumnSplit) {
-                            columns = splitTextIntoColumns(sourceText, effectiveColumnTextCount, effectiveVerticalColumns);
-                        }
-                        else if (useManualBreakWithExplicitLimits) {
-                            columns = buildVerticalColumnsRespectingManualLineBreaks(normalizedSourceText, effectiveColumnTextCount, effectiveVerticalColumns);
-                            if (columns.length > VERTICAL_TEXT_MAX_COLUMNS) {
-                                const overflow = columns.slice(VERTICAL_TEXT_MAX_COLUMNS - 1).join('');
-                                columns = columns.slice(0, VERTICAL_TEXT_MAX_COLUMNS - 1);
-                                columns.push(overflow);
-                            }
-                            effectiveVerticalColumns = columns.length;
-                        }
-                        else {
-                            let rowLoopColumnCount = effectiveVerticalColumns;
-                            if (reqKeepManualLineBreaks && sourceRowCount > rowLoopColumnCount) {
-                                rowLoopColumnCount = Math.min(Math.max(rowLoopColumnCount, sourceRowCount), VERTICAL_TEXT_MAX_COLUMNS);
-                            }
-                            for (let c = 0; c < rowLoopColumnCount; c++) {
-                                if (c < sourceRowCount) {
-                                    if (c === rowLoopColumnCount - 1 && rowLoopColumnCount < sourceRowCount) {
-                                        columns.push(lineTexts.slice(c).join(''));
-                                    }
-                                    else {
-                                        columns.push(lineTexts[c] || '');
-                                    }
-                                }
-                                else {
-                                    columns.push('');
-                                }
-                            }
-                            effectiveVerticalColumns = rowLoopColumnCount;
-                        }
+                        const lineTexts = splitVerticalTextSourceLines(textNode, sourceText, maxLineWidth, baseFontName, baseFontSize);
+                        const { columns, sourceRowCount, effectiveLineHeight, effectiveColumnTextCount, effectiveVerticalColumns, effectiveHeight, } = computeVerticalTextLayout(sourceText, lineTexts, req, targetFontSize, baseLineHeight, baseFontSize);
                         // Convert each column into vertical text (characters joined by \n)
                         const verticalColumnTexts = columns.map(col => [...col].join('\n'));
-                        // --- Helper to apply vertical style to a text node ---
-                        const applyVerticalStyle = (tn, content) => {
-                            tn.textAutoResize = 'HEIGHT';
-                            tn.characters = content;
-                            if (!reqKeepCurrentFontStyle) {
-                                tn.textAlignHorizontal = 'CENTER';
-                                tn.lineHeight = { value: effectiveLineHeight, unit: 'PIXELS' };
-                                // Newlines separate glyphs; paragraph spacing would stack on every line and swamp line height.
-                                tn.paragraphSpacing = 0;
-                            }
-                            tn.resize(0.01, tn.height);
+                        const columnStyle = {
+                            fontSizePx: req.fontSizePx,
+                            keepCurrentFontStyle: reqKeepCurrentFontStyle,
+                            lineHeightPx: effectiveLineHeight,
+                            colPadding,
                         };
-                        const colPadding = Math.round(originalLineHeight / 2);
-                        // --- Helper to create a column wrapper frame around a text node ---
-                        const wrapInColumnFrame = (tn, colIndex) => {
-                            const colFrame = figma.createFrame();
-                            colFrame.name = `縦書き Col ${colIndex + 1}`;
-                            colFrame.layoutMode = 'HORIZONTAL';
-                            colFrame.primaryAxisSizingMode = 'AUTO';
-                            colFrame.counterAxisSizingMode = 'AUTO';
-                            colFrame.paddingLeft = colPadding;
-                            colFrame.paddingRight = colPadding;
-                            colFrame.paddingTop = 0;
-                            colFrame.paddingBottom = 0;
-                            colFrame.itemSpacing = 0;
-                            colFrame.fills = [];
-                            colFrame.clipsContent = false;
-                            colFrame.setPluginData('fgVerticalText', 'true');
-                            colFrame.setPluginData('fgVerticalTextColFrame', 'true');
-                            colFrame.appendChild(tn);
-                            return colFrame;
-                        };
+                        const applyVerticalStyle = (tn, content) => applyVerticalTextColumnStyle(tn, content, columnStyle);
+                        const wrapInColumnFrame = (tn, colIndex) => wrapVerticalTextColumn(tn, colIndex, colPadding);
                         // --- Create or update outer wrapper ---
                         if (!isRerun || !wrapperNode) {
                             const parent = textNode.parent;
@@ -12318,19 +12723,10 @@ figma.ui.onmessage = async (msg) => {
                             const textIdx = parent.children.indexOf(textNode);
                             const textX = textNode.x;
                             const textY = textNode.y;
-                            const wrapper = figma.createFrame();
-                            wrapper.name = '縦書き Wrapper';
-                            wrapper.layoutMode = 'HORIZONTAL';
-                            wrapper.primaryAxisSizingMode = 'AUTO';
-                            wrapper.counterAxisSizingMode = 'AUTO';
-                            wrapper.paddingLeft = 0;
-                            wrapper.paddingRight = 0;
-                            wrapper.paddingTop = 0;
-                            wrapper.paddingBottom = 0;
-                            wrapper.itemSpacing = 0;
-                            wrapper.fills = [];
-                            wrapper.clipsContent = false;
+                            const wrapper = createVerticalTextWrapperFrame();
                             parent.insertChild(textIdx, wrapper);
+                            if (textNode.layoutPositioning === 'ABSOLUTE')
+                                wrapper.layoutPositioning = 'ABSOLUTE';
                             wrapper.x = textX;
                             wrapper.y = textY;
                             // Apply style to original text, wrap in column frame, add to wrapper
@@ -12373,29 +12769,14 @@ figma.ui.onmessage = async (msg) => {
                             const col1Frame = wrapInColumnFrame(textNode, 0);
                             wrapperNode.appendChild(col1Frame);
                         }
-                        // --- Create additional columns (2+), each in its own frame.
-                        // Insert new columns at the front so Col 1 remains on the right, which
-                        // matches vertical CJK reading order.
-                        for (let c = 1; c < verticalColumnTexts.length; c++) {
-                            const colText = verticalColumnTexts[c];
-                            if (!colText)
-                                continue;
-                            const colNode = styleTemplateNode ? styleTemplateNode.clone() : figma.createText();
-                            colNode.visible = true;
-                            if (!styleTemplateNode) {
-                                colNode.fontName = baseFontName;
-                                colNode.fontSize = baseFontSize;
-                                colNode.fills = baseFills;
-                                if (typeof textNode.letterSpacing !== 'symbol') {
-                                    colNode.letterSpacing = textNode.letterSpacing;
-                                }
-                            }
-                            applyVerticalStyle(colNode, colText);
-                            colNode.setPluginData('fgVerticalText', 'true');
-                            colNode.setPluginData('fgVerticalTextExtra', 'true');
-                            const colFrame = wrapInColumnFrame(colNode, c);
-                            wrapperNode.insertChild(0, colFrame);
-                        }
+                        // --- Create additional columns (2+), each in its own frame ---
+                        insertVerticalTextExtraColumns(wrapperNode, verticalColumnTexts, columnStyle, {
+                            styleTemplate: styleTemplateNode,
+                            fontName: baseFontName,
+                            fontSize: baseFontSize,
+                            fills: baseFills,
+                            letterSpacingFrom: textNode,
+                        });
                         // --- Store plugin data ---
                         const pluginData = {
                             'fgVerticalText': 'true',
@@ -12405,29 +12786,27 @@ figma.ui.onmessage = async (msg) => {
                             'fgVerticalTextSourceRowCount': String(sourceRowCount),
                             'fgVerticalTextColumnTextCount': String(effectiveColumnTextCount),
                             'fgVerticalTextMaxCharsPerColumn': String(effectiveColumnTextCount),
-                            'fgVerticalTextUseVerticalColumns': String(reqUseVerticalColumns),
+                            'fgVerticalTextUseVerticalColumns': String(req.useVerticalColumns),
                             'fgVerticalTextVerticalColumns': String(effectiveVerticalColumns),
                             'fgVerticalTextLineHeightPx': String(effectiveLineHeight),
                             'fgVerticalTextHeightPx': String(effectiveHeight),
                             'fgVerticalTextKeepCurrentFontStyle': reqKeepCurrentFontStyle ? 'true' : 'false',
-                            'fgVerticalTextKeepManualBreaks': reqKeepManualLineBreaks ? 'true' : 'false',
-                            'fgVerticalTextUnicodeVerticalPunctuation': reqUnicodeVerticalPunctuation ? 'true' : 'false',
+                            'fgVerticalTextKeepManualBreaks': req.keepManualLineBreaks ? 'true' : 'false',
+                            'fgVerticalTextUnicodeVerticalPunctuation': req.unicodeVerticalPunctuation ? 'true' : 'false',
                         };
                         for (const [key, val] of Object.entries(pluginData)) {
                             textNode.setPluginData(key, val);
                             wrapperNode.setPluginData(key, val);
                         }
-                        if (styleTemplateNode && !styleTemplateNode.removed) {
-                            styleTemplateNode.remove();
-                        }
                         updated++;
                     }
                     catch (nodeError) {
-                        if (styleTemplateNode && !styleTemplateNode.removed) {
-                            styleTemplateNode.remove();
-                        }
                         console.error('local-verticalize-text failed for node', node.id, nodeError);
                         failed++;
+                    }
+                    finally {
+                        if (styleTemplateNode && !styleTemplateNode.removed)
+                            styleTemplateNode.remove();
                     }
                 }
                 figma.ui.postMessage({
@@ -12441,6 +12820,136 @@ figma.ui.onmessage = async (msg) => {
             catch (error) {
                 console.error('local-verticalize-text failed', error);
                 figma.ui.postMessage({ type: 'error', message: `Verticalize text failed: ${(error === null || error === void 0 ? void 0 : error.message) || 'Unknown error'}` });
+            }
+            break;
+        }
+        case 'reset-vertical-text-to-horizontal': {
+            try {
+                clearVerticalTextCanvasPreview();
+                let restored = 0;
+                let skipped = 0;
+                let failed = 0;
+                const restoredNodes = [];
+                const handled = new Set();
+                for (const node of selection) {
+                    // A wrapper and one of its columns can both be selected; the first reset removes the other.
+                    if (node.removed)
+                        continue;
+                    let target = resolveVerticalTextSelectionTarget(node);
+                    // An extra column (2+) was selected: restore from the wrapper's main text, which holds the saved layout.
+                    if (target && target.wrapperNode && target.textNode.getPluginData('fgVerticalTextExtra') === 'true') {
+                        target = resolveVerticalTextSelectionTarget(target.wrapperNode) || target;
+                    }
+                    if (!target || !target.isRerun) {
+                        skipped++;
+                        continue;
+                    }
+                    const key = target.wrapperNode ? target.wrapperNode.id : target.textNode.id;
+                    if (handled.has(key))
+                        continue;
+                    handled.add(key);
+                    try {
+                        restoredNodes.push(await resetVerticalTextToHorizontal(target));
+                        restored++;
+                    }
+                    catch (nodeError) {
+                        console.error('reset-vertical-text-to-horizontal failed for node', node.id, nodeError);
+                        failed++;
+                    }
+                }
+                if (restoredNodes.length > 0) {
+                    figma.currentPage.selection = restoredNodes;
+                }
+                figma.ui.postMessage({
+                    type: 'reset-vertical-text-to-horizontal-result',
+                    restored,
+                    skipped,
+                    failed,
+                    total: selection.length
+                });
+            }
+            catch (error) {
+                console.error('reset-vertical-text-to-horizontal failed', error);
+                figma.ui.postMessage({ type: 'error', message: `Reset to horizontal failed: ${(error === null || error === void 0 ? void 0 : error.message) || 'Unknown error'}` });
+            }
+            break;
+        }
+        case 'clear-vertical-text-canvas-preview': {
+            clearVerticalTextCanvasPreview();
+            break;
+        }
+        // Drawer preview: the same layout Run would build for the first convertible layer. With
+        // `canvasPreview`, also shows the result on the canvas in place of every selected layer.
+        case 'preview-vertical-text': {
+            const requestId = msg.requestId;
+            const reply = (data) => {
+                figma.ui.postMessage(Object.assign({ type: 'preview-vertical-text-result', requestId }, data));
+            };
+            try {
+                const req = parseVerticalTextRequest(msg);
+                // One target per layout: a wrapper and one of its columns can both be selected.
+                const targets = [];
+                const seenAnchors = new Set();
+                for (const node of selection) {
+                    const resolved = resolveVerticalTextSelectionTarget(node);
+                    if (!resolved)
+                        continue;
+                    const anchorId = getVerticalTextCanvasAnchor(resolved).id;
+                    if (seenAnchors.has(anchorId))
+                        continue;
+                    seenAnchors.add(anchorId);
+                    targets.push(resolved);
+                }
+                const targetCount = targets.length;
+                let canvasPreviewCount = 0;
+                if (msg.canvasPreview === true) {
+                    canvasPreviewCount = await replaceVerticalTextCanvasPreview(targets, req);
+                }
+                else {
+                    clearVerticalTextCanvasPreview();
+                }
+                const target = targets[0];
+                if (!target) {
+                    reply({ ok: false, reason: selection.length === 0 ? 'empty' : 'no-text', selectionCount: selection.length });
+                    break;
+                }
+                const { textNode, isRerun } = target;
+                const sourceText = getVerticalTextSourceText(target, req);
+                const totalCharCount = countCodePoints(sourceText.replace(/\r/g, '').replace(/\n/g, ''));
+                if (totalCharCount > VERTICAL_TEXT_MAX_FLAT_CODEPOINTS) {
+                    reply({ ok: false, reason: 'too-long', selectionCount: selection.length });
+                    break;
+                }
+                const baseFontSize = getVerticalTextBaseFontSize(textNode);
+                const baseFontName = getVerticalTextBaseFontName(textNode);
+                const baseLineHeight = typeof textNode.lineHeight !== 'symbol' ? textNode.lineHeight : null;
+                const maxLineWidth = getVerticalTextWrapWidth(textNode, isRerun);
+                const { lineTexts, approximate } = await getVerticalTextPreviewLines(textNode, sourceText, maxLineWidth, baseFontName, baseFontSize);
+                const targetFontSize = req.fontSizePx > 0 ? req.fontSizePx : baseFontSize;
+                const layout = computeVerticalTextLayout(sourceText, lineTexts, req, targetFontSize, baseLineHeight, baseFontSize);
+                const textAlign = req.keepCurrentFontStyle ? textNode.textAlignHorizontal : 'CENTER';
+                reply({
+                    ok: true,
+                    selectionCount: selection.length,
+                    targetCount,
+                    canvasPreviewCount,
+                    isRerun,
+                    approximate,
+                    fontFamily: baseFontName.family,
+                    fontStyle: baseFontName.style,
+                    fontSize: targetFontSize,
+                    textAlign,
+                    colPadding: getVerticalTextColumnPadding(textNode, isRerun, req.fontSizePx),
+                    columns: layout.columns,
+                    lineHeightPx: layout.effectiveLineHeight,
+                    columnTextCount: layout.effectiveColumnTextCount,
+                    verticalColumns: layout.effectiveVerticalColumns,
+                    heightPx: layout.effectiveHeight,
+                });
+            }
+            catch (error) {
+                console.error('preview-vertical-text failed', error);
+                reply({ ok: false, reason: 'error', message: (error === null || error === void 0 ? void 0 : error.message) || 'Unknown error' });
             }
             break;
         }
@@ -12483,7 +12992,12 @@ figma.ui.onmessage = async (msg) => {
                 let failed = 0;
                 for (let i = 0; i < entries.length; i++) {
                     const { target, original } = entries[i];
-                    const next = translated[i] !== undefined && translated[i] !== null ? String(translated[i]).trim() : '';
+                    const result = translated[i];
+                    if (result === null) {
+                        failed++;
+                        continue;
+                    }
+                    const next = result.trim();
                     if (!next || next === original) {
                         skipped++;
                         continue;
@@ -12544,9 +13058,19 @@ figma.ui.onmessage = async (msg) => {
                 const translated = await translateStringsWithGtx(segments, targetLang);
                 let renamed = 0;
                 let skipped = 0;
+                let failed = 0;
                 for (let i = 0; i < parts.length; i++) {
-                    const { node, prefix, segment, fullOriginal } = parts[i];
-                    const t = translated[i] !== undefined && translated[i] !== null ? String(translated[i]).trim() : '';
+                    const { node, prefix, fullOriginal } = parts[i];
+                    const result = translated[i];
+                    if (result === null) {
+                        failed++;
+                        continue;
+                    }
+                    const t = result.trim();
+                    if (!t) {
+                        skipped++;
+                        continue;
+                    }
                     let nextFull = prefix ? `${prefix}${t}` : t;
                     if (keepOriginal && fullOriginal) {
                         nextFull = `${nextFull} (${fullOriginal})`;
@@ -12562,6 +13086,7 @@ figma.ui.onmessage = async (msg) => {
                     type: 'local-google-translate-naming-result',
                     renamed,
                     skipped,
+                    failed,
                     total: targets.length
                 });
                 figma.ui.postMessage({ type: 'selection-info', data: buildSelectionInfoWithDescendants(figma.currentPage.selection).items });
@@ -13058,6 +13583,10 @@ figma.ui.onmessage = async (msg) => {
                         text.fontName = font;
                         text.characters = glyph.text;
                         text.fontSize = size;
+                        if (color) {
+                            const { r, g, b } = fontMappingHexToRgb(color);
+                            text.fills = [{ type: 'SOLID', color: { r, g, b } }];
+                        }
                         container.appendChild(text);
                         text.x = (size - text.width) / 2;
                         text.y = (size - text.height) / 2;
@@ -13067,19 +13596,37 @@ figma.ui.onmessage = async (msg) => {
                 }
                 if (icon && icon.svg) {
                     const svgNode = figma.createNodeFromSvg(icon.svg);
-                    const offsetX = (size - svgNode.width) / 2;
-                    const offsetY = (size - svgNode.height) / 2;
-                    const children = [...svgNode.children];
-                    for (const child of children) {
-                        container.appendChild(child);
-                        child.x += offsetX;
-                        child.y += offsetY;
+                    try {
+                        const offsetX = (size - svgNode.width) / 2;
+                        const offsetY = (size - svgNode.height) / 2;
+                        const children = [...svgNode.children];
+                        for (const child of children) {
+                            container.appendChild(child);
+                            child.x += offsetX;
+                            child.y += offsetY;
+                        }
+                        return children.length > 0;
                     }
-                    svgNode.remove();
-                    return true;
+                    finally {
+                        svgNode.remove();
+                    }
                 }
                 return false;
             };
+            // One icon with broken SVG must not stop the batch or leave an empty container behind.
+            const tryPopulateIconContainer = async (container, icon) => {
+                let populated = false;
+                try {
+                    populated = await populateIconContainer(container, icon);
+                }
+                catch (error) {
+                    console.warn('Could not import icon', icon && icon.id, error);
+                }
+                if (!populated)
+                    container.remove();
+                return populated;
+            };
+            let importedCount = 0;
             try {
                 const nodes = [];
                 const gap = 40;
@@ -13107,11 +13654,9 @@ figma.ui.onmessage = async (msg) => {
                         const comp = figma.createComponent();
                         comp.resize(size, size);
                         comp.name = `Category=${category}, Icon Name=${iconName}`;
-                        const ok = await populateIconContainer(comp, icon);
-                        if (!ok) {
-                            comp.remove();
+                        if (!(await tryPopulateIconContainer(comp, icon)))
                             continue;
-                        }
+                        importedCount++;
                         batchComponents.push(comp);
                     }
                     if (batchComponents.length > 0) {
@@ -13179,11 +13724,9 @@ figma.ui.onmessage = async (msg) => {
                             comp.name = componentName;
                             comp.x = x;
                             comp.y = y;
-                            const ok = await populateIconContainer(comp, icon);
-                            if (!ok) {
-                                comp.remove();
+                            if (!(await tryPopulateIconContainer(comp, icon)))
                                 continue;
-                            }
+                            importedCount++;
                             nodes.push(comp);
                         }
                         else {
@@ -13194,18 +13737,25 @@ figma.ui.onmessage = async (msg) => {
                             frame.x = x;
                             frame.y = y;
                             frame.fills = []; // Transparent background
-                            const ok = await populateIconContainer(frame, icon);
-                            if (!ok) {
-                                frame.remove();
+                            if (!(await tryPopulateIconContainer(frame, icon)))
                                 continue;
-                            }
+                            importedCount++;
                             nodes.push(frame);
                         }
                     }
                 }
+                if (importedCount === 0) {
+                    figma.ui.postMessage({ type: 'error', message: 'None of the icons could be imported.' });
+                    break;
+                }
                 figma.currentPage.selection = nodes;
                 figma.viewport.scrollAndZoomIntoView(nodes);
-                figma.ui.postMessage({ type: 'success', message: `Imported ${icons.length} icons.` });
+                figma.ui.postMessage({
+                    type: 'success',
+                    message: importedCount === icons.length
+                        ? `Imported ${importedCount} icons.`
+                        : `Imported ${importedCount} of ${icons.length} icons. The rest could not be read.`
+                });
             }
             catch (error) {
                 console.error('Batch import failed:', error);
@@ -13337,7 +13887,7 @@ figma.ui.onmessage = async (msg) => {
             const networkVertices = Array.isArray(vn === null || vn === void 0 ? void 0 : vn.vertices) ? vn.vertices : null;
             const rawSegments = Array.isArray(vn === null || vn === void 0 ? void 0 : vn.segments) ? vn.segments : [];
             if (node.type === 'VECTOR' || node.type === 'BOOLEAN_OPERATION') {
-                const n = (_h = networkVertices === null || networkVertices === void 0 ? void 0 : networkVertices.length) !== null && _h !== void 0 ? _h : 0;
+                const n = (_g = networkVertices === null || networkVertices === void 0 ? void 0 : networkVertices.length) !== null && _g !== void 0 ? _g : 0;
                 const previewVertices = n > 0
                     ? networkVertices.map((v) => ({ x: Number(v.x), y: Number(v.y) }))
                     : [];
@@ -13447,6 +13997,8 @@ figma.ui.onmessage = async (msg) => {
                     rootNodes = figma.currentPage.children;
                 }
                 else if (source === 'file') {
+                    // Pages are loaded on demand, so an unvisited page has no readable children yet.
+                    await figma.loadAllPagesAsync();
                     const allNodes = [];
                     for (const page of figma.root.children) {
                         for (const child of page.children) {
@@ -13579,8 +14131,12 @@ figma.ui.onmessage = async (msg) => {
                         return false;
                     return true;
                 }
+                let visitedNodeCount = 0;
                 async function traverseNode(node) {
                     var _a, _b, _d, _f, _g, _h;
+                    visitedNodeCount++;
+                    if (visitedNodeCount % 500 === 0)
+                        await yieldToFigma();
                     const collectColor = categories.includes('colors') && shouldCollectColor(node);
                     const nodeArea = ('width' in node && 'height' in node && typeof node.width === 'number' && typeof node.height === 'number')
                         ? node.width * node.height
@@ -13828,8 +14384,15 @@ figma.ui.onmessage = async (msg) => {
                         }
                     }
                 }
-                for (const node of rootNodes) {
-                    await traverseNode(node);
+                const skipInvisibleBefore = figma.skipInvisibleInstanceChildren;
+                figma.skipInvisibleInstanceChildren = true;
+                try {
+                    for (const node of rootNodes) {
+                        await traverseNode(node);
+                    }
+                }
+                finally {
+                    figma.skipInvisibleInstanceChildren = skipInvisibleBefore;
                 }
                 // Collect style IDs referenced by selected nodes (for selection-scoped extraction)
                 const usedPaintStyleIds = new Set();
@@ -13875,7 +14438,7 @@ figma.ui.onmessage = async (msg) => {
                         for (const style of paintStyles) {
                             if (source === 'selection' && !usedPaintStyleIds.has(style.id))
                                 continue;
-                            const firstPaint = (_j = style.paints) === null || _j === void 0 ? void 0 : _j[0];
+                            const firstPaint = (_h = style.paints) === null || _h === void 0 ? void 0 : _h[0];
                             if (firstPaint && firstPaint.type === 'SOLID') {
                                 const hex = rgbToHex(firstPaint.color.r, firstPaint.color.g, firstPaint.color.b);
                                 if (!rawColors.has(hex)) {
@@ -13892,18 +14455,18 @@ figma.ui.onmessage = async (msg) => {
                         for (const style of textStyles) {
                             if (source === 'selection' && !usedTextStyleIds.has(style.id))
                                 continue;
-                            const key = `${(_k = style.fontName) === null || _k === void 0 ? void 0 : _k.family}/${(_l = style.fontName) === null || _l === void 0 ? void 0 : _l.style}/${style.fontSize}`;
+                            const key = `${(_j = style.fontName) === null || _j === void 0 ? void 0 : _j.family}/${(_k = style.fontName) === null || _k === void 0 ? void 0 : _k.style}/${style.fontSize}`;
                             if (!rawFontStyles.has(key)) {
                                 rawFontStyles.set(key, {
-                                    fontFamily: ((_m = style.fontName) === null || _m === void 0 ? void 0 : _m.family) || '',
-                                    fontWeight: ((_o = style.fontName) === null || _o === void 0 ? void 0 : _o.style) || 'Regular',
+                                    fontFamily: ((_l = style.fontName) === null || _l === void 0 ? void 0 : _l.family) || '',
+                                    fontWeight: ((_m = style.fontName) === null || _m === void 0 ? void 0 : _m.style) || 'Regular',
                                     fontSize: style.fontSize,
                                     lineHeight: style.lineHeight,
                                     letterSpacing: style.letterSpacing,
                                     styleName: style.name
                                 });
                             }
-                            if ((_p = style.fontName) === null || _p === void 0 ? void 0 : _p.family)
+                            if ((_o = style.fontName) === null || _o === void 0 ? void 0 : _o.family)
                                 rawFontFamilies.add(style.fontName.family);
                             if (style.fontSize)
                                 rawFontSizes.add(style.fontSize);
@@ -13925,8 +14488,8 @@ figma.ui.onmessage = async (msg) => {
                                         const color = s.color ? `rgba(${Math.round(s.color.r * 255)},${Math.round(s.color.g * 255)},${Math.round(s.color.b * 255)},${Math.round((s.color.a || 1) * 100) / 100})` : 'rgba(0,0,0,0.1)';
                                         rawShadows.set(key, {
                                             type: effect.type,
-                                            value: `${((_q = s.offset) === null || _q === void 0 ? void 0 : _q.x) || 0}px ${((_r = s.offset) === null || _r === void 0 ? void 0 : _r.y) || 0}px ${s.radius}px ${s.spread || 0}px ${color}`,
-                                            offsetX: ((_s = s.offset) === null || _s === void 0 ? void 0 : _s.x) || 0, offsetY: ((_t = s.offset) === null || _t === void 0 ? void 0 : _t.y) || 0,
+                                            value: `${((_p = s.offset) === null || _p === void 0 ? void 0 : _p.x) || 0}px ${((_q = s.offset) === null || _q === void 0 ? void 0 : _q.y) || 0}px ${s.radius}px ${s.spread || 0}px ${color}`,
+                                            offsetX: ((_r = s.offset) === null || _r === void 0 ? void 0 : _r.x) || 0, offsetY: ((_s = s.offset) === null || _s === void 0 ? void 0 : _s.y) || 0,
                                             blur: s.radius, spread: s.spread || 0, color,
                                             styleName: style.name
                                         });
@@ -14852,11 +15415,11 @@ figma.ui.onmessage = async (msg) => {
                     else {
                         const theme = dsData.theme || {};
                         const bullets = [];
-                        const dominantBg = ((_u = theme.dominantBackground) === null || _u === void 0 ? void 0 : _u.hex) || ((_x = (_w = (_v = dsData.colors) === null || _v === void 0 ? void 0 : _v.background) === null || _w === void 0 ? void 0 : _w[0]) === null || _x === void 0 ? void 0 : _x.hex);
-                        const brand = ((_y = theme.brand) === null || _y === void 0 ? void 0 : _y.hex) || ((_1 = (_0 = (_z = dsData.colors) === null || _z === void 0 ? void 0 : _z.brand) === null || _0 === void 0 ? void 0 : _0[0]) === null || _1 === void 0 ? void 0 : _1.hex) || ((_4 = (_3 = (_2 = dsData.colors) === null || _2 === void 0 ? void 0 : _2.primary) === null || _3 === void 0 ? void 0 : _3[0]) === null || _4 === void 0 ? void 0 : _4.hex);
-                        const primaryFamily = ((_5 = theme.typography) === null || _5 === void 0 ? void 0 : _5.primaryFamily) || ((_7 = (_6 = dsData.typography) === null || _6 === void 0 ? void 0 : _6.fontFamilies) === null || _7 === void 0 ? void 0 : _7[0]);
-                        const weights = ((_8 = theme.typography) === null || _8 === void 0 ? void 0 : _8.weights) || ((_9 = dsData.typography) === null || _9 === void 0 ? void 0 : _9.fontWeights) || [];
-                        const sizeRange = (_10 = theme.typography) === null || _10 === void 0 ? void 0 : _10.sizeRange;
+                        const dominantBg = ((_t = theme.dominantBackground) === null || _t === void 0 ? void 0 : _t.hex) || ((_w = (_v = (_u = dsData.colors) === null || _u === void 0 ? void 0 : _u.background) === null || _v === void 0 ? void 0 : _v[0]) === null || _w === void 0 ? void 0 : _w.hex);
+                        const brand = ((_x = theme.brand) === null || _x === void 0 ? void 0 : _x.hex) || ((_0 = (_z = (_y = dsData.colors) === null || _y === void 0 ? void 0 : _y.brand) === null || _z === void 0 ? void 0 : _z[0]) === null || _0 === void 0 ? void 0 : _0.hex) || ((_3 = (_2 = (_1 = dsData.colors) === null || _1 === void 0 ? void 0 : _1.primary) === null || _2 === void 0 ? void 0 : _2[0]) === null || _3 === void 0 ? void 0 : _3.hex);
+                        const primaryFamily = ((_4 = theme.typography) === null || _4 === void 0 ? void 0 : _4.primaryFamily) || ((_6 = (_5 = dsData.typography) === null || _5 === void 0 ? void 0 : _5.fontFamilies) === null || _6 === void 0 ? void 0 : _6[0]);
+                        const weights = ((_7 = theme.typography) === null || _7 === void 0 ? void 0 : _7.weights) || ((_8 = dsData.typography) === null || _8 === void 0 ? void 0 : _8.fontWeights) || [];
+                        const sizeRange = (_9 = theme.typography) === null || _9 === void 0 ? void 0 : _9.sizeRange;
                         const radiusRange = theme.radiusRange;
                         const shadowLevels = theme.shadowLevels;
                         bullets.push(`Theme mode: ${theme.mode === 'dark' ? 'Dark' : 'Light'}`);
@@ -14927,7 +15490,7 @@ figma.ui.onmessage = async (msg) => {
                             swatch.fills = [{ type: 'SOLID', color: { r, g, b } }];
                             card.appendChild(swatch);
                             card.appendChild(createLabel(c.hex || '', 11));
-                            const nameLabel = createLabel(((_11 = c.name) === null || _11 === void 0 ? void 0 : _11.split('/').pop()) || '', 10);
+                            const nameLabel = createLabel(((_10 = c.name) === null || _10 === void 0 ? void 0 : _10.split('/').pop()) || '', 10);
                             nameLabel.resize(SWATCH_SIZE, nameLabel.height);
                             nameLabel.textAutoResize = 'HEIGHT';
                             card.appendChild(nameLabel);
@@ -15164,7 +15727,7 @@ figma.ui.onmessage = async (msg) => {
                         row.counterAxisAlignItems = 'CENTER';
                         row.itemSpacing = 12;
                         row.fills = [];
-                        const label = createLabel(`${((_12 = t.name) === null || _12 === void 0 ? void 0 : _12.split('/').pop()) || ''} (${t.value}px)`, 12);
+                        const label = createLabel(`${((_11 = t.name) === null || _11 === void 0 ? void 0 : _11.split('/').pop()) || ''} (${t.value}px)`, 12);
                         label.resize(120, label.height);
                         label.textAutoResize = 'HEIGHT';
                         row.appendChild(label);
@@ -15357,7 +15920,7 @@ figma.ui.onmessage = async (msg) => {
                 }
                 if (!('findAll' in node))
                     continue;
-                const textNodes = node.findAll((child) => child.type === 'TEXT');
+                const textNodes = node.findAllWithCriteria({ types: ['TEXT'] });
                 for (const textNode of textNodes) {
                     textNodeIds.push(textNode.id);
                 }
@@ -15450,7 +16013,7 @@ figma.ui.onmessage = async (msg) => {
                 }
                 if (!('findAll' in node))
                     continue;
-                const textNodes = node.findAll((child) => child.type === 'TEXT');
+                const textNodes = node.findAllWithCriteria({ types: ['TEXT'] });
                 for (const textNode of textNodes) {
                     textNodeIds.push(textNode.id);
                 }
@@ -16006,9 +16569,9 @@ figma.ui.onmessage = async (msg) => {
             const commands = Array.isArray(incomingCommands)
                 ? incomingCommands.map(graphSanitizeCommand).filter(Boolean)
                 : [];
-            console.log('Received commands:', commands);
             let success = 0;
             let failed = 0;
+            let skipped = 0;
             let firstError = null;
             // Reset cancellation flag at the start of each batch
             executionCancelled = false;
@@ -16024,6 +16587,7 @@ figma.ui.onmessage = async (msg) => {
             }
             // Track created nodes by reference ID or index for connector creation
             const createdNodes = persistentCreatedNodes;
+            const refIdsFromEarlierBatches = new Set(persistentCreatedNodes.keys());
             const createdNodesByName = new Map();
             const nodesToSelect = [];
             const intendedRelativePositions = new Map();
@@ -16036,11 +16600,10 @@ figma.ui.onmessage = async (msg) => {
             for (const cmd of commands) {
                 if (cmd.refId) {
                     if (refIdSet.has(cmd.refId)) {
-                        figma.notify(`Error: Duplicate refId detected: ${cmd.refId}`, { error: true });
-                        return;
+                        throw new Error(`Two commands create the same refId "${cmd.refId}", so nothing was run`);
                     }
                     refIdSet.add(cmd.refId);
-                    const name = (cmd.name || '').toLowerCase();
+                    const name = String(cmd.name || '').toLowerCase();
                     const shapeActions = new Set(['createEllipse', 'createPolygon', 'createStar', 'createLine', 'createNodeFromSvg', 'createVector']);
                     const iconKeywords = ['icon', 'avatar', 'symbol', 'glyph', 'badge', 'notification', 'dot', 'indicator', 'chevron', 'arrow', 'status', 'mark'];
                     const isIconByName = iconKeywords.some(kw => {
@@ -18609,6 +19172,7 @@ figma.ui.onmessage = async (msg) => {
                 const initialFailed = failed;
                 let node = null;
                 let beforeValue = null;
+                let skipReason = '';
                 // Trigger correction after Pass 1 (Creation) and before Pass 2 (Hierarchy)
                 // This ensures creation pass artifacts are cleaned up
                 if (i > 0 && creationActions.has(orderedCommands[i - 1].action) && !creationActions.has(cmd.action)) {
@@ -18663,7 +19227,7 @@ figma.ui.onmessage = async (msg) => {
                         'createGridStyle', 'updateGridStyle'
                     ]);
                     // If the command doesn't target a specific node, expand it to all selected nodes
-                    if (!cmd.nodeId && currentSelection.length > 1 && !creationActions.has(cmd.action) && !hierarchyActions.has(cmd.action) && !globalActions.has(cmd.action)) {
+                    if (!cmd.nodeId && !cmd.refId && currentSelection.length > 1 && !creationActions.has(cmd.action) && !hierarchyActions.has(cmd.action) && !globalActions.has(cmd.action)) {
                         const expandedCommands = currentSelection.map(node => (Object.assign(Object.assign({}, cmd), { nodeId: node.id })));
                         orderedCommands.splice(i, 1, ...expandedCommands);
                         cmd = orderedCommands[i];
@@ -18682,13 +19246,19 @@ figma.ui.onmessage = async (msg) => {
                         if (!node && cmd.action !== 'createComponentSet' &&
                             cmd.action !== 'zoomToSelection' && cmd.action !== 'zoom-to-selection' &&
                             cmd.action !== 'setViewport' && cmd.action !== 'set-viewport') {
-                            if (!cmd.isPass3 && !cmd.isPass4) {
-                                // failed++;
+                            // Pass 3 commands run again in pass 4, so count them once.
+                            if (!cmd.isPass3) {
+                                failed++;
+                                skipReason = targetId ? `Layer "${targetId}" was not found` : 'No target layer, and nothing is selected';
+                                if (!firstError)
+                                    firstError = { action: cmd.action, nodeId: targetId, message: skipReason };
                             }
                             continue;
                         }
                         if (node && (node.removed || (cmd.action !== 'setVisible' && cmd.action !== 'focusNode' && cmd.action !== 'focus-node' && !isEffectivelyVisible(node)))) {
-                            success++;
+                            skipReason = node.removed ? 'The layer was removed' : 'The layer is hidden';
+                            if (!cmd.isPass3)
+                                skipped++;
                             continue;
                         }
                     }
@@ -19403,7 +19973,7 @@ figma.ui.onmessage = async (msg) => {
                                     shapeNode = rect;
                                     break;
                                 }
-                                case 'ellipse':
+                                case 'ellipse': {
                                     const ellipse = figma.createEllipse();
                                     ellipse.resize(cellWidth, cellHeight);
                                     ellipse.fills = [{ type: 'SOLID', color: { r: fillColor.r, g: fillColor.g, b: fillColor.b } }];
@@ -19414,7 +19984,8 @@ figma.ui.onmessage = async (msg) => {
                                     ellipse.name = `Ellipse ${i + 1}`;
                                     shapeNode = ellipse;
                                     break;
-                                case 'polygon':
+                                }
+                                case 'polygon': {
                                     const polygon = figma.createPolygon();
                                     polygon.resize(cellWidth, cellHeight);
                                     polygon.fills = [{ type: 'SOLID', color: { r: fillColor.r, g: fillColor.g, b: fillColor.b } }];
@@ -19426,7 +19997,8 @@ figma.ui.onmessage = async (msg) => {
                                     polygon.name = `Polygon ${i + 1}`;
                                     shapeNode = polygon;
                                     break;
-                                case 'star':
+                                }
+                                case 'star': {
                                     const star = figma.createStar();
                                     star.resize(cellWidth, cellHeight);
                                     star.fills = [{ type: 'SOLID', color: { r: fillColor.r, g: fillColor.g, b: fillColor.b } }];
@@ -19439,7 +20011,8 @@ figma.ui.onmessage = async (msg) => {
                                     star.name = `Star ${i + 1}`;
                                     shapeNode = star;
                                     break;
-                                case 'line':
+                                }
+                                case 'line': {
                                     const line = figma.createLine();
                                     line.resize(cellWidth, 0);
                                     line.strokes = [{ type: 'SOLID', color: { r: fillColor.r, g: fillColor.g, b: fillColor.b } }];
@@ -19447,7 +20020,8 @@ figma.ui.onmessage = async (msg) => {
                                     line.name = `Line ${i + 1}`;
                                     shapeNode = line;
                                     break;
-                                case 'arrow':
+                                }
+                                case 'arrow': {
                                     const arrowFrame = figma.createFrame();
                                     arrowFrame.resize(cellWidth, cellHeight);
                                     arrowFrame.fills = [];
@@ -19468,7 +20042,8 @@ figma.ui.onmessage = async (msg) => {
                                     arrowFrame.name = `Arrow ${i + 1}`;
                                     shapeNode = arrowFrame;
                                     break;
-                                case 'frame':
+                                }
+                                case 'frame': {
                                     const frame = figma.createFrame();
                                     frame.resize(cellWidth, cellHeight);
                                     frame.fills = [{ type: 'SOLID', color: { r: fillColor.r, g: fillColor.g, b: fillColor.b } }];
@@ -19482,7 +20057,8 @@ figma.ui.onmessage = async (msg) => {
                                     frame.name = `Frame ${i + 1}`;
                                     shapeNode = frame;
                                     break;
-                                case 'selectedLayer':
+                                }
+                                case 'selectedLayer': {
                                     // For selected layer, we would need to clone existing selection
                                     // This is complex, so for now create a rectangle as fallback
                                     const selectedRect = figma.createRectangle();
@@ -19491,6 +20067,7 @@ figma.ui.onmessage = async (msg) => {
                                     selectedRect.name = `Selected Layer ${i + 1}`;
                                     shapeNode = selectedRect;
                                     break;
+                                }
                             }
                             if (shapeNode) {
                                 shapeNode.x = pos.x;
@@ -19542,7 +20119,7 @@ figma.ui.onmessage = async (msg) => {
                                 try {
                                     text.remove();
                                 }
-                                catch (_52) {
+                                catch (_51) {
                                     /* ignore */
                                 }
                                 failed++;
@@ -19647,7 +20224,7 @@ figma.ui.onmessage = async (msg) => {
                     if (cmd.action === 'duplicate') {
                         // resolveNodeSmart handles refId, id, name, and case-insensitivity
                         const sourceId = cmd.nodeId || cmd.refId;
-                        let sourceNode = await resolveNodeSmart(sourceId);
+                        const sourceNode = await resolveNodeSmart(sourceId);
                         if (!sourceNode) {
                             console.error('Duplicate failed: Source node not found', sourceId);
                             failed++;
@@ -19755,7 +20332,7 @@ figma.ui.onmessage = async (msg) => {
                             // Only search if there are still keys to handle
                             if (keysToHandle.length > 0) {
                                 // Single pass to find all candidates, instead of one pass per key
-                                const textNodes = clone.findAll((n) => n.type === 'TEXT');
+                                const textNodes = clone.findAllWithCriteria({ types: ['TEXT'] });
                                 const textNodeMap = new Map();
                                 // In case of duplicates, last one wins or first one? Usually first one in tree order is better for "title" etc.
                                 // so we set if not present.
@@ -19920,7 +20497,7 @@ figma.ui.onmessage = async (msg) => {
                                 }
                                 // 2. Fallback: Text Node Lookup for remaining keys
                                 if (keysToHandle.length > 0) {
-                                    const textNodes = instance.findAll((n) => n.type === 'TEXT');
+                                    const textNodes = instance.findAllWithCriteria({ types: ['TEXT'] });
                                     const textNodeMap = new Map();
                                     for (const tn of textNodes) {
                                         if (!textNodeMap.has(tn.name)) {
@@ -19962,13 +20539,13 @@ figma.ui.onmessage = async (msg) => {
                             const defaultColWidth = cmd.defaultColWidth || 150;
                             const _borderParsed = cmd.borderColor ? parseHexColor(cmd.borderColor) : { r: 0.898, g: 0.906, b: 0.922, a: 1 };
                             const borderColor = { r: _borderParsed.r, g: _borderParsed.g, b: _borderParsed.b };
-                            const borderOpacity = (_13 = _borderParsed.a) !== null && _13 !== void 0 ? _13 : 1;
+                            const borderOpacity = (_12 = _borderParsed.a) !== null && _12 !== void 0 ? _12 : 1;
                             const _headerParsed = cmd.headerColor ? parseHexColor(cmd.headerColor) : { r: 0.961, g: 0.965, b: 0.973, a: 1 };
                             const headerColor = { r: _headerParsed.r, g: _headerParsed.g, b: _headerParsed.b };
-                            const headerOpacity = (_14 = _headerParsed.a) !== null && _14 !== void 0 ? _14 : 1;
+                            const headerOpacity = (_13 = _headerParsed.a) !== null && _13 !== void 0 ? _13 : 1;
                             const _altParsed = cmd.alternateRowColor ? parseHexColor(cmd.alternateRowColor) : null;
                             const alternateRowColor = _altParsed ? { r: _altParsed.r, g: _altParsed.g, b: _altParsed.b } : null;
-                            const alternateRowOpacity = (_15 = _altParsed === null || _altParsed === void 0 ? void 0 : _altParsed.a) !== null && _15 !== void 0 ? _15 : 1;
+                            const alternateRowOpacity = (_14 = _altParsed === null || _altParsed === void 0 ? void 0 : _altParsed.a) !== null && _14 !== void 0 ? _14 : 1;
                             const table = figma.createFrame();
                             registerCreatedNode(table, cmd.refId, cmd.name);
                             table.name = cmd.name || 'Table';
@@ -20325,7 +20902,7 @@ figma.ui.onmessage = async (msg) => {
                             vector.strokeCap = 'ARROW_EQUILATERAL';
                             vector.strokeJoin = 'ROUND';
                             vector.cornerRadius = 8;
-                            const strokeWeight = (_16 = cmd.strokeWeight) !== null && _16 !== void 0 ? _16 : 2;
+                            const strokeWeight = (_15 = cmd.strokeWeight) !== null && _15 !== void 0 ? _15 : 2;
                             const strokeColor = cmd.strokeColor ? parseHexColor(cmd.strokeColor) : { r: 0.8, g: 0.8, b: 0.8, a: 1 };
                             vector.strokes = [{ type: 'SOLID', color: { r: strokeColor.r, g: strokeColor.g, b: strokeColor.b } }];
                             vector.strokeWeight = strokeWeight;
@@ -20864,8 +21441,7 @@ figma.ui.onmessage = async (msg) => {
                             style.name = cmd.name || 'New Text Style';
                             const family = cmd.fontFamily || 'Inter';
                             const fontStyle = cmd.fontStyle || 'Regular';
-                            await smartLoadFont({ family, style: fontStyle });
-                            style.fontName = { family, style: fontStyle };
+                            style.fontName = await smartLoadFont({ family, style: fontStyle });
                             if (typeof cmd.fontSize === 'number')
                                 style.fontSize = cmd.fontSize;
                             if (cmd.lineHeight) {
@@ -20895,7 +21471,7 @@ figma.ui.onmessage = async (msg) => {
                             if (effectType === 'LAYER_BLUR' || effectType === 'BACKGROUND_BLUR') {
                                 style.effects = [{
                                         type: effectType,
-                                        radius: (_17 = cmd.radius) !== null && _17 !== void 0 ? _17 : 8,
+                                        radius: (_16 = cmd.radius) !== null && _16 !== void 0 ? _16 : 8,
                                         visible: true
                                     }];
                             }
@@ -20904,9 +21480,9 @@ figma.ui.onmessage = async (msg) => {
                                 style.effects = [{
                                         type: 'INNER_SHADOW',
                                         color: { r: color.r, g: color.g, b: color.b, a: color.a },
-                                        offset: { x: (_18 = cmd.offsetX) !== null && _18 !== void 0 ? _18 : 0, y: (_19 = cmd.offsetY) !== null && _19 !== void 0 ? _19 : 2 },
-                                        radius: (_20 = cmd.radius) !== null && _20 !== void 0 ? _20 : 8,
-                                        spread: (_21 = cmd.spread) !== null && _21 !== void 0 ? _21 : 0,
+                                        offset: { x: (_17 = cmd.offsetX) !== null && _17 !== void 0 ? _17 : 0, y: (_18 = cmd.offsetY) !== null && _18 !== void 0 ? _18 : 2 },
+                                        radius: (_19 = cmd.radius) !== null && _19 !== void 0 ? _19 : 8,
+                                        spread: (_20 = cmd.spread) !== null && _20 !== void 0 ? _20 : 0,
                                         visible: true,
                                         blendMode: cmd.blendMode || 'NORMAL'
                                     }];
@@ -20916,9 +21492,9 @@ figma.ui.onmessage = async (msg) => {
                                 const shadowEffect = {
                                     type: 'DROP_SHADOW',
                                     color: { r: color.r, g: color.g, b: color.b, a: color.a },
-                                    offset: { x: (_22 = cmd.offsetX) !== null && _22 !== void 0 ? _22 : 0, y: (_23 = cmd.offsetY) !== null && _23 !== void 0 ? _23 : 4 },
-                                    radius: (_24 = cmd.radius) !== null && _24 !== void 0 ? _24 : 8,
-                                    spread: (_25 = cmd.spread) !== null && _25 !== void 0 ? _25 : 0,
+                                    offset: { x: (_21 = cmd.offsetX) !== null && _21 !== void 0 ? _21 : 0, y: (_22 = cmd.offsetY) !== null && _22 !== void 0 ? _22 : 4 },
+                                    radius: (_23 = cmd.radius) !== null && _23 !== void 0 ? _23 : 8,
+                                    spread: (_24 = cmd.spread) !== null && _24 !== void 0 ? _24 : 0,
                                     visible: true,
                                     blendMode: cmd.blendMode || 'NORMAL'
                                 };
@@ -21023,8 +21599,7 @@ figma.ui.onmessage = async (msg) => {
                                 if (cmd.fontFamily || cmd.fontStyle) {
                                     const family = cmd.fontFamily || textStyle.fontName.family;
                                     const fontStyleStr = cmd.fontStyle || textStyle.fontName.style;
-                                    await smartLoadFont({ family, style: fontStyleStr });
-                                    textStyle.fontName = { family, style: fontStyleStr };
+                                    textStyle.fontName = await smartLoadFont({ family, style: fontStyleStr });
                                 }
                                 if (typeof cmd.fontSize === 'number')
                                     textStyle.fontSize = cmd.fontSize;
@@ -21065,7 +21640,7 @@ figma.ui.onmessage = async (msg) => {
                                     if (existingEffects.length > 0 && (existingEffects[0].type === 'DROP_SHADOW' || existingEffects[0].type === 'INNER_SHADOW')) {
                                         const existing = existingEffects[0];
                                         const c = cmd.color ? parseHexColor(cmd.color) : existing.color;
-                                        existingEffects[0] = Object.assign(Object.assign({}, existing), { color: { r: c.r, g: c.g, b: c.b, a: c.a !== undefined ? c.a : existing.color.a }, offset: { x: (_26 = cmd.offsetX) !== null && _26 !== void 0 ? _26 : existing.offset.x, y: (_27 = cmd.offsetY) !== null && _27 !== void 0 ? _27 : existing.offset.y }, radius: (_28 = cmd.radius) !== null && _28 !== void 0 ? _28 : existing.radius, spread: (_29 = cmd.spread) !== null && _29 !== void 0 ? _29 : existing.spread });
+                                        existingEffects[0] = Object.assign(Object.assign({}, existing), { color: { r: c.r, g: c.g, b: c.b, a: c.a !== undefined ? c.a : existing.color.a }, offset: { x: (_25 = cmd.offsetX) !== null && _25 !== void 0 ? _25 : existing.offset.x, y: (_26 = cmd.offsetY) !== null && _26 !== void 0 ? _26 : existing.offset.y }, radius: (_27 = cmd.radius) !== null && _27 !== void 0 ? _27 : existing.radius, spread: (_28 = cmd.spread) !== null && _28 !== void 0 ? _28 : existing.spread });
                                         effectStyle.effects = existingEffects;
                                     }
                                 }
@@ -21139,8 +21714,7 @@ figma.ui.onmessage = async (msg) => {
                                 const newStyle = figma.createTextStyle();
                                 newStyle.name = newName;
                                 newStyle.description = src.description;
-                                await smartLoadFont(src.fontName);
-                                newStyle.fontName = src.fontName;
+                                newStyle.fontName = await smartLoadFont(src.fontName);
                                 newStyle.fontSize = src.fontSize;
                                 newStyle.lineHeight = src.lineHeight;
                                 newStyle.letterSpacing = src.letterSpacing;
@@ -21190,10 +21764,10 @@ figma.ui.onmessage = async (msg) => {
                                         grids.push({
                                             pattern: g.pattern,
                                             alignment: g.alignment || 'STRETCH',
-                                            gutterSize: (_30 = g.gutterSize) !== null && _30 !== void 0 ? _30 : 20,
-                                            count: (_31 = g.count) !== null && _31 !== void 0 ? _31 : 12,
+                                            gutterSize: (_29 = g.gutterSize) !== null && _29 !== void 0 ? _29 : 20,
+                                            count: (_30 = g.count) !== null && _30 !== void 0 ? _30 : 12,
                                             sectionSize: g.sectionSize,
-                                            offset: (_32 = g.offset) !== null && _32 !== void 0 ? _32 : 0,
+                                            offset: (_31 = g.offset) !== null && _31 !== void 0 ? _31 : 0,
                                             visible: g.visible !== undefined ? g.visible : true,
                                             color: g.color ? (() => { const c = parseHexColor(g.color); return { r: c.r, g: c.g, b: c.b, a: c.a }; })() : { r: 1, g: 0, b: 0, a: 0.1 }
                                         });
@@ -21201,7 +21775,7 @@ figma.ui.onmessage = async (msg) => {
                                     else {
                                         grids.push({
                                             pattern: 'GRID',
-                                            sectionSize: (_33 = g.sectionSize) !== null && _33 !== void 0 ? _33 : 10,
+                                            sectionSize: (_32 = g.sectionSize) !== null && _32 !== void 0 ? _32 : 10,
                                             visible: g.visible !== undefined ? g.visible : true,
                                             color: g.color ? (() => { const c = parseHexColor(g.color); return { r: c.r, g: c.g, b: c.b, a: c.a }; })() : { r: 1, g: 0, b: 0, a: 0.1 }
                                         });
@@ -21259,10 +21833,10 @@ figma.ui.onmessage = async (msg) => {
                                         grids.push({
                                             pattern: g.pattern,
                                             alignment: g.alignment || 'STRETCH',
-                                            gutterSize: (_34 = g.gutterSize) !== null && _34 !== void 0 ? _34 : 20,
-                                            count: (_35 = g.count) !== null && _35 !== void 0 ? _35 : 12,
+                                            gutterSize: (_33 = g.gutterSize) !== null && _33 !== void 0 ? _33 : 20,
+                                            count: (_34 = g.count) !== null && _34 !== void 0 ? _34 : 12,
                                             sectionSize: g.sectionSize,
-                                            offset: (_36 = g.offset) !== null && _36 !== void 0 ? _36 : 0,
+                                            offset: (_35 = g.offset) !== null && _35 !== void 0 ? _35 : 0,
                                             visible: g.visible !== undefined ? g.visible : true,
                                             color: g.color ? (() => { const c = parseHexColor(g.color); return { r: c.r, g: c.g, b: c.b, a: c.a }; })() : { r: 1, g: 0, b: 0, a: 0.1 }
                                         });
@@ -21270,7 +21844,7 @@ figma.ui.onmessage = async (msg) => {
                                     else {
                                         grids.push({
                                             pattern: 'GRID',
-                                            sectionSize: (_37 = g.sectionSize) !== null && _37 !== void 0 ? _37 : 10,
+                                            sectionSize: (_36 = g.sectionSize) !== null && _36 !== void 0 ? _36 : 10,
                                             visible: g.visible !== undefined ? g.visible : true,
                                             color: g.color ? (() => { const c = parseHexColor(g.color); return { r: c.r, g: c.g, b: c.b, a: c.a }; })() : { r: 1, g: 0, b: 0, a: 0.1 }
                                         });
@@ -21361,7 +21935,7 @@ figma.ui.onmessage = async (msg) => {
                         }
                         try {
                             const nodeIds = cmd.nodeIds || [];
-                            let ewNodes = [];
+                            const ewNodes = [];
                             for (const id of nodeIds) {
                                 const n = await resolveNodeSmart(id);
                                 if (n)
@@ -21709,32 +22283,38 @@ figma.ui.onmessage = async (msg) => {
                             bottom: n.y + n.height
                         }));
                         switch (cmd.alignment) {
-                            case 'LEFT':
+                            case 'LEFT': {
                                 const minX = Math.min(...bounds.map(b => b.x));
                                 nodes.forEach(n => { n.x = minX; });
                                 break;
-                            case 'RIGHT':
+                            }
+                            case 'RIGHT': {
                                 const maxRight = Math.max(...bounds.map(b => b.right));
                                 nodes.forEach(n => { n.x = maxRight - n.width; });
                                 break;
-                            case 'TOP':
+                            }
+                            case 'TOP': {
                                 const minY = Math.min(...bounds.map(b => b.y));
                                 nodes.forEach(n => { n.y = minY; });
                                 break;
-                            case 'BOTTOM':
+                            }
+                            case 'BOTTOM': {
                                 const maxBottom = Math.max(...bounds.map(b => b.bottom));
                                 nodes.forEach(n => { n.y = maxBottom - n.height; });
                                 break;
+                            }
                             case 'CENTER_H':
-                            case 'CENTER_HORIZONTAL':
+                            case 'CENTER_HORIZONTAL': {
                                 const avgCenterX = bounds.reduce((sum, b) => sum + b.centerX, 0) / bounds.length;
                                 nodes.forEach(n => { n.x = avgCenterX - n.width / 2; });
                                 break;
+                            }
                             case 'CENTER_V':
-                            case 'CENTER_VERTICAL':
+                            case 'CENTER_VERTICAL': {
                                 const avgCenterY = bounds.reduce((sum, b) => sum + b.centerY, 0) / bounds.length;
                                 nodes.forEach(n => { n.y = avgCenterY - n.height / 2; });
                                 break;
+                            }
                         }
                         success++;
                         continue;
@@ -22813,21 +23393,6 @@ figma.ui.onmessage = async (msg) => {
                             break;
                         }
                         case 'setFill':
-                        case 'swapPaints':
-                            if ('fills' in node) {
-                                const color = parseHexColor(cmd.color);
-                                const successFlag = smartSetFill(node, { r: color.r, g: color.g, b: color.b, a: color.a });
-                                if (successFlag) {
-                                    success++;
-                                }
-                                else {
-                                    failed++;
-                                }
-                            }
-                            else {
-                                failed++;
-                            }
-                            break;
                         case 'simulateOklchGradient': {
                             let changed = false;
                             const includeFills = cmd.includeFills !== false;
@@ -22875,7 +23440,7 @@ figma.ui.onmessage = async (msg) => {
                             if (!hueShiftOriginalCache.has(node.id)) {
                                 hueShiftOriginalCache.set(node.id, cachedSnapshot);
                             }
-                            restoreHueShiftSnapshot(node, cachedSnapshot);
+                            await restoreHueShiftSnapshot(node, cachedSnapshot);
                             const adjustOptions = cmd.adjustOptions && typeof cmd.adjustOptions === 'object'
                                 ? cmd.adjustOptions
                                 : {};
@@ -23013,12 +23578,7 @@ figma.ui.onmessage = async (msg) => {
                                     return effect;
                                 });
                                 if (effectChanged) {
-                                    if ('effectStyleId' in nodeRef) {
-                                        try {
-                                            nodeRef.effectStyleId = '';
-                                        }
-                                        catch (_error) { }
-                                    }
+                                    // Assigning effects also detaches any effect style.
                                     nodeRef.effects = nextEffects;
                                     hueChanged = true;
                                 }
@@ -23115,7 +23675,7 @@ figma.ui.onmessage = async (msg) => {
                                             }
                                             fills[index] = Object.assign(Object.assign(Object.assign(Object.assign({}, existing), { imageHash,
                                                 scaleMode }), (scaleMode === 'TILE'
-                                                ? { scalingFactor: (_38 = scalingFactor !== null && scalingFactor !== void 0 ? scalingFactor : existing.scalingFactor) !== null && _38 !== void 0 ? _38 : 1 }
+                                                ? { scalingFactor: (_37 = scalingFactor !== null && scalingFactor !== void 0 ? scalingFactor : existing.scalingFactor) !== null && _37 !== void 0 ? _37 : 1 }
                                                 : { scalingFactor: undefined })), (filters ? { filters } : {}));
                                         }
                                     }
@@ -23822,7 +24382,6 @@ figma.ui.onmessage = async (msg) => {
                                     const originalY = node.y;
                                     const originalLayoutGrow = 'layoutGrow' in node ? node.layoutGrow : 0;
                                     const originalLayoutAlign = 'layoutAlign' in node ? node.layoutAlign : 'INHERIT';
-                                    const absTransform = node.absoluteTransform;
                                     const name = cmd.name || node.name;
                                     // Check if node is inside an instance (cannot be moved/replaced)
                                     const insideInst = isNodeInsideInstance(node);
@@ -24148,9 +24707,9 @@ figma.ui.onmessage = async (msg) => {
                                 // Parses variant names ("State=Normal, Layout=Vertical") to determine
                                 // a logical column axis and row axis, mirroring the Button quick action.
                                 if (layoutOpts.layoutWrap === 'WRAP' && componentSet.children.length > 1) {
-                                    const gapX = (_39 = layoutOpts.itemSpacing) !== null && _39 !== void 0 ? _39 : 32;
-                                    const gapY = (_40 = layoutOpts.counterAxisSpacing) !== null && _40 !== void 0 ? _40 : 32;
-                                    const gridPadding = (_41 = layoutOpts.padding) !== null && _41 !== void 0 ? _41 : 40;
+                                    const gapX = (_38 = layoutOpts.itemSpacing) !== null && _38 !== void 0 ? _38 : 32;
+                                    const gapY = (_39 = layoutOpts.counterAxisSpacing) !== null && _39 !== void 0 ? _39 : 32;
+                                    const gridPadding = (_40 = layoutOpts.padding) !== null && _40 !== void 0 ? _40 : 40;
                                     const children = componentSet.children;
                                     // Parse each variant's property map from its name
                                     const childProps = children.map(c => {
@@ -24354,7 +24913,7 @@ figma.ui.onmessage = async (msg) => {
                                     }
                                     // Override text content in the variant
                                     if ('findAll' in newVariant) {
-                                        const allTextNodes = newVariant.findAll((n) => n.type === 'TEXT');
+                                        const allTextNodes = newVariant.findAllWithCriteria({ types: ['TEXT'] });
                                         // "text" → update only the PRIMARY text node (largest font size)
                                         if (cmd.text && allTextNodes.length > 0) {
                                             let primaryText = allTextNodes[0];
@@ -25441,7 +26000,9 @@ figma.ui.onmessage = async (msg) => {
                                     // If fontName is mixed, fall back to loading all fonts.
                                     const fn = textNode.fontName;
                                     if (fn && typeof fn !== 'symbol') {
-                                        await smartLoadFont(fn);
+                                        if (textNode.hasMissingFont || !(await tryLoadFont(fn))) {
+                                            throw new Error(`"${textNode.name}" uses the font "${fn.family} ${fn.style}", which is not available here`);
+                                        }
                                     }
                                     else {
                                         await loadAllFontsForTextNode(textNode);
@@ -25521,7 +26082,7 @@ figma.ui.onmessage = async (msg) => {
                                 textTarget = tNode || null;
                             }
                             if (textTarget) {
-                                const newText = (_42 = cmd.text) !== null && _42 !== void 0 ? _42 : '';
+                                const newText = (_41 = cmd.text) !== null && _41 !== void 0 ? _41 : '';
                                 if (textTarget.type === 'TEXT') {
                                     const textNode = textTarget;
                                     try {
@@ -25572,12 +26133,12 @@ figma.ui.onmessage = async (msg) => {
                             if (node.type === 'TEXT') {
                                 const textNode = node;
                                 try {
-                                    const delimiter = (_43 = cmd.delimiter) !== null && _43 !== void 0 ? _43 : '';
-                                    const keepDelimiter = (_44 = cmd.keepDelimiter) !== null && _44 !== void 0 ? _44 : false;
+                                    const delimiter = (_42 = cmd.delimiter) !== null && _42 !== void 0 ? _42 : '';
+                                    const keepDelimiter = (_43 = cmd.keepDelimiter) !== null && _43 !== void 0 ? _43 : false;
                                     const attachDelimiterToPrevious = cmd.attachDelimiterToPrevious === true;
                                     const trimLeadingSpaces = cmd.trimLeadingSpaces === true;
-                                    const direction = (_45 = cmd.direction) !== null && _45 !== void 0 ? _45 : 'VERTICAL';
-                                    const spacing = (_46 = cmd.spacing) !== null && _46 !== void 0 ? _46 : 0;
+                                    const direction = (_44 = cmd.direction) !== null && _44 !== void 0 ? _44 : 'VERTICAL';
+                                    const spacing = (_45 = cmd.spacing) !== null && _45 !== void 0 ? _45 : 0;
                                     const wrapInAutoLayout = cmd.wrapInAutoLayout === true;
                                     const splitVisualLines = cmd.splitVisualLines === true;
                                     // Load all fonts first
@@ -25833,7 +26394,7 @@ figma.ui.onmessage = async (msg) => {
                                         try {
                                             const style = await figma.getStyleByIdAsync(styleId);
                                             if (style && style.type === 'TEXT' && style.fontName) {
-                                                await smartLoadFont(style.fontName);
+                                                await tryLoadFont(style.fontName);
                                             }
                                         }
                                         catch (err) {
@@ -25984,7 +26545,7 @@ figma.ui.onmessage = async (msg) => {
                                         ? cmd.textSubstring
                                         : (typeof cmd.substring === 'string' ? cmd.substring : '');
                                     if (substring) {
-                                        const match = findSubstringTextRange(fullText, substring, (_47 = cmd.occurrence) !== null && _47 !== void 0 ? _47 : 0);
+                                        const match = findSubstringTextRange(fullText, substring, (_46 = cmd.occurrence) !== null && _46 !== void 0 ? _46 : 0);
                                         if (match) {
                                             rangeStart = match.start;
                                             rangeEnd = match.end;
@@ -26077,7 +26638,7 @@ figma.ui.onmessage = async (msg) => {
                                         ? cmd.textSubstring
                                         : (typeof cmd.substring === 'string' ? cmd.substring : '');
                                     if (substring) {
-                                        const match = findSubstringTextRange(fullText, substring, (_48 = cmd.occurrence) !== null && _48 !== void 0 ? _48 : 0);
+                                        const match = findSubstringTextRange(fullText, substring, (_47 = cmd.occurrence) !== null && _47 !== void 0 ? _47 : 0);
                                         if (match) {
                                             rangeStart = match.start;
                                             rangeEnd = match.end;
@@ -27200,7 +27761,7 @@ figma.ui.onmessage = async (msg) => {
                                 }
                                 figma.currentPage.appendChild(lineHeightMeasureNode);
                                 for (let idx = 0; idx <= lineIndex; idx++) {
-                                    const startCharIndex = (_49 = lineStartIndices[idx]) !== null && _49 !== void 0 ? _49 : 0;
+                                    const startCharIndex = (_48 = lineStartIndices[idx]) !== null && _48 !== void 0 ? _48 : 0;
                                     let lineHeight = defaultLineHeight;
                                     let naturalHeight = defaultLineHeight;
                                     if (startCharIndex < originalText.length) {
@@ -27332,7 +27893,7 @@ figma.ui.onmessage = async (msg) => {
                                     const rubyWidth = rubyNode.width;
                                     const rubyHeight = rubyNode.height;
                                     // Determine line origin considering alignment
-                                    const lineOriginX = (_50 = lineOriginXs[currentLineIndex]) !== null && _50 !== void 0 ? _50 : nodeBaseX;
+                                    const lineOriginX = (_49 = lineOriginXs[currentLineIndex]) !== null && _49 !== void 0 ? _49 : nodeBaseX;
                                     // Calculate target position
                                     const targetX = lineOriginX + xOffset + (baseWidth - rubyWidth) / 2;
                                     const targetY = nodeBaseY + yOffset + topLeading - rubyHeight - rubyGap;
@@ -27440,7 +28001,7 @@ figma.ui.onmessage = async (msg) => {
                         case 'removeAnnotation':
                             if ('annotations' in node) {
                                 const existing = (node.annotations || []);
-                                const index = (_51 = cmd.index) !== null && _51 !== void 0 ? _51 : -1;
+                                const index = (_50 = cmd.index) !== null && _50 !== void 0 ? _50 : -1;
                                 if (index >= 0 && index < existing.length) {
                                     existing.splice(index, 1);
                                     node.annotations = existing;
@@ -27505,6 +28066,7 @@ figma.ui.onmessage = async (msg) => {
                         action: cmd.action,
                         name: displayName,
                         status: status,
+                        reason: skipReason || undefined,
                         nodeId: resolvedId,
                         preview: getCommandPreview(cmd),
                         before: beforeValue,
@@ -27513,191 +28075,202 @@ figma.ui.onmessage = async (msg) => {
                     });
                 }
             }
-            // Pass 4.5: Auto-fix text sizing and icon sizing for created nodes
-            // Text nodes in auto-layout parents should use FILL horizontal for multi-line content.
-            // Icon nodes should always use FIXED sizing.
-            if (!executionCancelled) {
-                let pass45Count = 0;
-                for (const [refId, node] of createdNodes) {
-                    if (executionCancelled)
-                        break;
-                    if (!node || node.removed)
-                        continue;
-                    // A. Text node auto-FILL: If a text node is in an auto-layout parent and
-                    // still has HUG horizontal, but its content is likely multi-line, switch to FILL.
-                    if (node.type === 'TEXT' && node.parent && node.parent.type === 'FRAME') {
-                        const parent = node.parent;
-                        if (parent.layoutMode !== 'NONE') {
-                            const textNode = node;
-                            if (textNode.layoutSizingHorizontal === 'HUG') {
-                                const chars = textNode.characters || '';
-                                if (chars.length > 40 || chars.includes('\n')) {
-                                    try {
-                                        textNode.layoutSizingHorizontal = 'FILL';
-                                    }
-                                    catch (e) {
-                                        // Ignore if the node doesn't support this
+            // The layers above are already in place, so a problem in these clean-up passes must not hide the result.
+            try {
+                // Pass 4.5: Auto-fix text sizing and icon sizing for created nodes
+                // Text nodes in auto-layout parents should use FILL horizontal for multi-line content.
+                // Icon nodes should always use FIXED sizing.
+                if (!executionCancelled) {
+                    let pass45Count = 0;
+                    for (const [refId, node] of createdNodes) {
+                        if (executionCancelled)
+                            break;
+                        if (!node || node.removed)
+                            continue;
+                        // A. Text node auto-FILL: If a text node is in an auto-layout parent and
+                        // still has HUG horizontal, but its content is likely multi-line, switch to FILL.
+                        if (node.type === 'TEXT' && node.parent && node.parent.type === 'FRAME') {
+                            const parent = node.parent;
+                            if (parent.layoutMode !== 'NONE') {
+                                const textNode = node;
+                                if (textNode.layoutSizingHorizontal === 'HUG') {
+                                    const chars = textNode.characters || '';
+                                    if (chars.length > 40 || chars.includes('\n')) {
+                                        try {
+                                            textNode.layoutSizingHorizontal = 'FILL';
+                                        }
+                                        catch (e) {
+                                            // Ignore if the node doesn't support this
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    // B. Icon/shape node auto-FIXED: Ensure icon-like and shape nodes retain FIXED sizing
-                    // so they don't get stretched inside auto-layout parents.
-                    const intent = intentMap.get(refId) || Array.from(intentMap.values()).find(i => { var _a; return ((_a = createdNodes.get(i.refId)) === null || _a === void 0 ? void 0 : _a.id) === node.id; });
-                    const shouldForceFixed = (intent && intent.isIcon) || isIconOrShapeNode(node);
-                    if (shouldForceFixed && 'layoutSizingHorizontal' in node) {
-                        const n = node;
-                        if (n.layoutSizingHorizontal === 'FILL' || n.layoutSizingVertical === 'FILL') {
-                            try {
-                                n.layoutSizingHorizontal = 'FIXED';
-                                n.layoutSizingVertical = 'FIXED';
-                            }
-                            catch (e) {
-                                // Ignore if the node doesn't support this
-                            }
-                        }
-                    }
-                    // Yield periodically to keep Figma responsive
-                    pass45Count++;
-                    if (pass45Count % 10 === 0) {
-                        await yieldAndCheck();
-                    }
-                }
-            }
-            if (!executionCancelled && enforceGraphManualLayout) {
-                const visited = new Set();
-                for (const [, node] of createdNodes) {
-                    if (!node || node.removed)
-                        continue;
-                    stripAutoLayoutDeep(node, visited);
-                }
-            }
-            // Pass 5: Minimal Safety Enforcement (Linter Pass)
-            // Only fix missing auto layout, never override explicit intent.
-            if (!executionCancelled && !enforceGraphManualLayout) {
-                for (const node of createdNodes.values()) {
-                    if (executionCancelled)
-                        break;
-                    if (node && !node.removed && typeof node === 'object' && node.type === 'FRAME') {
-                        const frame = node;
-                        const intent = intentMap.get(frame.id) || Array.from(intentMap.values()).find(i => { var _a; return ((_a = createdNodes.get(i.refId)) === null || _a === void 0 ? void 0 : _a.id) === frame.id; });
-                        if (!intent)
-                            continue;
-                        if (intent.isIcon || isIconOrShapeNode(frame))
-                            continue;
-                        // Only apply if frame has children and NO layout mode was set by Pass 3
-                        if (frame.children.length > 0 && frame.layoutMode === 'NONE') {
-                            console.log(`Safety Net: Applying fallback Auto Layout to orphan frame ${frame.name}`);
-                            const beforeValue = 'None';
-                            // Guess direction ONLY as a last resort
-                            let fallbackMode = 'VERTICAL';
-                            if (frame.children.length > 1) {
-                                const children = [...frame.children];
-                                let xDiffTotal = 0;
-                                let yDiffTotal = 0;
-                                for (let j = 0; j < children.length - 1; j++) {
-                                    xDiffTotal += Math.abs(children[j + 1].x - children[j].x);
-                                    yDiffTotal += Math.abs(children[j + 1].y - children[j].y);
+                        // B. Icon/shape node auto-FIXED: Ensure icon-like and shape nodes retain FIXED sizing
+                        // so they don't get stretched inside auto-layout parents.
+                        const intent = intentMap.get(refId) || Array.from(intentMap.values()).find(i => { var _a; return ((_a = createdNodes.get(i.refId)) === null || _a === void 0 ? void 0 : _a.id) === node.id; });
+                        const shouldForceFixed = (intent && intent.isIcon) || isIconOrShapeNode(node);
+                        if (shouldForceFixed && 'layoutSizingHorizontal' in node) {
+                            const n = node;
+                            if (n.layoutSizingHorizontal === 'FILL' || n.layoutSizingVertical === 'FILL') {
+                                try {
+                                    n.layoutSizingHorizontal = 'FIXED';
+                                    n.layoutSizingVertical = 'FIXED';
                                 }
-                                if (xDiffTotal > yDiffTotal)
-                                    fallbackMode = 'HORIZONTAL';
+                                catch (e) {
+                                    // Ignore if the node doesn't support this
+                                }
                             }
-                            frame.layoutMode = fallbackMode;
-                            // Only set HUG if it's not a root
-                            if (!intent.isRoot) {
-                                frame.primaryAxisSizingMode = 'AUTO';
-                                frame.counterAxisSizingMode = 'AUTO';
-                            }
-                            frame.itemSpacing = 16;
-                            frame.paddingTop = 16;
-                            frame.paddingRight = 16;
-                            frame.paddingBottom = 16;
-                            frame.paddingLeft = 16;
-                            const afterValue = `${fallbackMode} (p:16, gap:16)`;
-                            commandDetails.push({
-                                action: 'autoLayoutSafetyNet',
-                                name: frame.name,
-                                status: 'success',
-                                nodeId: frame.id,
-                                preview: 'p:16 gap:16',
-                                before: beforeValue,
-                                after: afterValue
-                            });
+                        }
+                        // Yield periodically to keep Figma responsive
+                        pass45Count++;
+                        if (pass45Count % 10 === 0) {
+                            await yieldAndCheck();
                         }
                     }
                 }
-            }
-            // Toast notification for errors
-            if (failed > 0 && success === 0) {
-                const detail = firstError ? ` (${firstError.action || 'unknown'}: ${firstError.message})` : '';
-                figma.notify(`${failed} command(s) failed${detail}`, { error: true });
-            }
-            else if (failed > 0) {
-                const detail = firstError ? ` (${firstError.action || 'unknown'}: ${firstError.message})` : '';
-                figma.notify(`${success} succeeded, ${failed} failed${detail}`, { timeout: 2000 });
-            }
-            // Select the rectangle frame if one was created, or apply explicit selections
-            if (nodesToSelect.length > 0) {
-                figma.currentPage.selection = nodesToSelect;
-            }
-            else if (rectangleFrame) {
-                figma.currentPage.selection = [rectangleFrame];
-            }
-            // Post-execution: Create responsive clones if metadata provided
-            if (metadata && metadata.additionalSizes && Array.isArray(metadata.additionalSizes) && metadata.additionalSizes.length > 0) {
-                // Find the root frame from created nodes
-                // A root is a frame that has no parent in our intent graph
-                const rootNode = Array.from(createdNodes.values()).find(node => {
-                    if (node && typeof node === 'object' && node.type === 'FRAME') {
-                        const frameId = node.id;
-                        // Check intentMap for this ID or its refId
-                        const intent = Array.from(intentMap.values()).find(i => { var _a; return i.isRoot && (i.refId === frameId || (((_a = createdNodes.get(i.refId)) === null || _a === void 0 ? void 0 : _a.id) === frameId)); });
-                        return !!intent;
-                    }
-                    return false;
-                });
-                if (rootNode) {
-                    console.log('Generating responsive clones for sizes:', metadata.additionalSizes);
-                    let currentX = rootNode.x + rootNode.width + 100;
-                    for (const sizeStr of metadata.additionalSizes) {
-                        const parts = sizeStr.split('x');
-                        const w = parseInt(parts[0]);
-                        const h = parts.length > 1 ? parseInt(parts[1]) : rootNode.height;
-                        if (isNaN(w))
+                if (!executionCancelled && enforceGraphManualLayout) {
+                    const visited = new Set();
+                    for (const [refId, node] of createdNodes) {
+                        // Frames built by earlier batches keep their auto layout.
+                        if (!node || node.removed || refIdsFromEarlierBatches.has(refId))
                             continue;
-                        const clone = rootNode.clone();
-                        clone.x = currentX;
-                        clone.y = rootNode.y;
-                        clone.resize(w, h);
-                        clone.name = `${rootNode.name} (${sizeStr})`;
-                        currentX += w + 100;
-                        if (rootNode.parent) {
-                            rootNode.parent.appendChild(clone);
+                        stripAutoLayoutDeep(node, visited);
+                    }
+                }
+                // Pass 5: Minimal Safety Enforcement (Linter Pass)
+                // Only fix missing auto layout, never override explicit intent.
+                if (!executionCancelled && !enforceGraphManualLayout) {
+                    for (const node of createdNodes.values()) {
+                        if (executionCancelled)
+                            break;
+                        if (node && !node.removed && typeof node === 'object' && node.type === 'FRAME') {
+                            const frame = node;
+                            const intent = intentMap.get(frame.id) || Array.from(intentMap.values()).find(i => { var _a; return ((_a = createdNodes.get(i.refId)) === null || _a === void 0 ? void 0 : _a.id) === frame.id; });
+                            if (!intent)
+                                continue;
+                            if (intent.isIcon || isIconOrShapeNode(frame))
+                                continue;
+                            // Only apply if frame has children and NO layout mode was set by Pass 3
+                            if (frame.children.length > 0 && frame.layoutMode === 'NONE') {
+                                console.log(`Safety Net: Applying fallback Auto Layout to orphan frame ${frame.name}`);
+                                const beforeValue = 'None';
+                                // Guess direction ONLY as a last resort
+                                let fallbackMode = 'VERTICAL';
+                                if (frame.children.length > 1) {
+                                    const children = [...frame.children];
+                                    let xDiffTotal = 0;
+                                    let yDiffTotal = 0;
+                                    for (let j = 0; j < children.length - 1; j++) {
+                                        xDiffTotal += Math.abs(children[j + 1].x - children[j].x);
+                                        yDiffTotal += Math.abs(children[j + 1].y - children[j].y);
+                                    }
+                                    if (xDiffTotal > yDiffTotal)
+                                        fallbackMode = 'HORIZONTAL';
+                                }
+                                frame.layoutMode = fallbackMode;
+                                // Only set HUG if it's not a root
+                                if (!intent.isRoot) {
+                                    frame.primaryAxisSizingMode = 'AUTO';
+                                    frame.counterAxisSizingMode = 'AUTO';
+                                }
+                                frame.itemSpacing = 16;
+                                frame.paddingTop = 16;
+                                frame.paddingRight = 16;
+                                frame.paddingBottom = 16;
+                                frame.paddingLeft = 16;
+                                const afterValue = `${fallbackMode} (p:16, gap:16)`;
+                                commandDetails.push({
+                                    action: 'autoLayoutSafetyNet',
+                                    name: frame.name,
+                                    status: 'success',
+                                    nodeId: frame.id,
+                                    preview: 'p:16 gap:16',
+                                    before: beforeValue,
+                                    after: afterValue
+                                });
+                            }
+                        }
+                    }
+                }
+                // Toast notification for errors
+                if (failed > 0 && success === 0) {
+                    const detail = firstError ? ` (${firstError.action || 'unknown'}: ${firstError.message})` : '';
+                    figma.notify(`${failed} command(s) failed${detail}`, { error: true });
+                }
+                else if (failed > 0) {
+                    const detail = firstError ? ` (${firstError.action || 'unknown'}: ${firstError.message})` : '';
+                    figma.notify(`${success} succeeded, ${failed} failed${detail}`, { timeout: 2000 });
+                }
+                // Select the rectangle frame if one was created, or apply explicit selections
+                if (nodesToSelect.length > 0) {
+                    figma.currentPage.selection = nodesToSelect;
+                }
+                else if (rectangleFrame) {
+                    figma.currentPage.selection = [rectangleFrame];
+                }
+                // Post-execution: Create responsive clones if metadata provided
+                if (metadata && metadata.additionalSizes && Array.isArray(metadata.additionalSizes) && metadata.additionalSizes.length > 0) {
+                    // Find the root frame from created nodes
+                    // A root is a frame that has no parent in our intent graph
+                    const rootNode = Array.from(createdNodes.values()).find(node => {
+                        if (node && typeof node === 'object' && node.type === 'FRAME') {
+                            const frameId = node.id;
+                            // Check intentMap for this ID or its refId
+                            const intent = Array.from(intentMap.values()).find(i => { var _a; return i.isRoot && (i.refId === frameId || (((_a = createdNodes.get(i.refId)) === null || _a === void 0 ? void 0 : _a.id) === frameId)); });
+                            return !!intent;
+                        }
+                        return false;
+                    });
+                    if (rootNode) {
+                        console.log('Generating responsive clones for sizes:', metadata.additionalSizes);
+                        let currentX = rootNode.x + rootNode.width + 100;
+                        for (const sizeStr of metadata.additionalSizes) {
+                            const parts = sizeStr.split('x');
+                            const w = parseInt(parts[0]);
+                            const parsedHeight = parseInt(parts[1]);
+                            const h = parsedHeight > 0 ? parsedHeight : rootNode.height;
+                            if (!(w > 0))
+                                continue;
+                            const clone = rootNode.clone();
+                            clone.x = currentX;
+                            clone.y = rootNode.y;
+                            clone.resize(w, h);
+                            clone.name = `${rootNode.name} (${sizeStr})`;
+                            currentX += w + 100;
+                            if (rootNode.parent) {
+                                rootNode.parent.appendChild(clone);
+                            }
+                        }
+                    }
+                }
+                // Multi-page horizontal spacing: position top-level page frames side by side
+                if (metadata && metadata.multiPageHorizontalSpacing) {
+                    const screenWidth = metadata.screenWidth || 1440;
+                    const GAP = 200;
+                    const pageFrames = [];
+                    for (const [, node] of createdNodes) {
+                        if (node && !node.removed && node.type === 'FRAME' && node.parent === figma.currentPage) {
+                            pageFrames.push(node);
+                        }
+                    }
+                    if (pageFrames.length > 1) {
+                        // Sort by current x position so the leftmost frame is index 0
+                        pageFrames.sort((a, b) => a.x - b.x);
+                        const baseX = pageFrames[0].x;
+                        const baseY = pageFrames[0].y;
+                        for (let i = 0; i < pageFrames.length; i++) {
+                            pageFrames[i].x = baseX + i * (screenWidth + GAP);
+                            pageFrames[i].y = baseY;
                         }
                     }
                 }
             }
-            // Multi-page horizontal spacing: position top-level page frames side by side
-            if (metadata && metadata.multiPageHorizontalSpacing) {
-                const screenWidth = metadata.screenWidth || 1440;
-                const GAP = 200;
-                const pageFrames = [];
-                for (const [, node] of createdNodes) {
-                    if (node && !node.removed && node.type === 'FRAME' && node.parent === figma.currentPage) {
-                        pageFrames.push(node);
-                    }
-                }
-                if (pageFrames.length > 1) {
-                    // Sort by current x position so the leftmost frame is index 0
-                    pageFrames.sort((a, b) => a.x - b.x);
-                    const baseX = pageFrames[0].x;
-                    const baseY = pageFrames[0].y;
-                    for (let i = 0; i < pageFrames.length; i++) {
-                        pageFrames[i].x = baseX + i * (screenWidth + GAP);
-                        pageFrames[i].y = baseY;
-                    }
-                }
+            catch (error) {
+                console.error('Post-processing failed:', error);
+                failed++;
+                if (!firstError)
+                    firstError = { action: 'postProcessing', message: (error === null || error === void 0 ? void 0 : error.message) || 'Post-processing failed' };
             }
             // Commit this batch of commands to undo history
             figma.commitUndo();
@@ -27705,6 +28278,7 @@ figma.ui.onmessage = async (msg) => {
                 type: 'commands-executed',
                 success,
                 failed,
+                skipped,
                 error: firstError,
                 commands: commandDetails
             });
@@ -27832,7 +28406,7 @@ figma.ui.onmessage = async (msg) => {
             break;
         }
     }
-};
+}
 const SELECTION_CHANGE_DEBOUNCE_MS = 120;
 let selectionChangeDebounceTimer = null;
 let lastSelectionChangeSignature = '';
@@ -27844,6 +28418,12 @@ function emitSelectionChangedLite() {
     lastSelectionChangeSignature = signature;
     figma.ui.postMessage({ type: 'selection-changed', data: buildSelectionInfoLite(selection).items });
 }
+// A canvas preview must never outlive the plugin: put hidden layers back on close, and tidy up any
+// preview a previous run left behind (e.g. if it crashed) on start.
+figma.on('close', () => {
+    clearVerticalTextCanvasPreview();
+});
+void sweepVerticalTextCanvasPreviewLeftovers();
 // Listen for selection changes
 figma.on('selectionchange', () => {
     if (selectionChangeDebounceTimer) {

@@ -9,6 +9,18 @@ export const INITIAL_BOT_MESSAGE_HTML = `
               </svg>
               <span class="initial-message-title" data-i18n="settings.chat.initialMessageTitle">Hello! I'm your Figma AI assistant.</span>
               <span class="initial-message-body" data-i18n="settings.chat.initialMessageBody">Select Figma elements and ask a question, or just type directly.</span>
+              <div class="first-run">
+                <div class="first-run-option">
+                  <span class="first-run-title" data-i18n="settings.firstRun.keyTitle">Use the AI features</span>
+                  <span class="first-run-body" data-i18n="settings.firstRun.keyBody">Add a Gemini or OpenAI key, or connect Ollama. Keys are stored on this computer only.</span>
+                  <button type="button" class="first-run-btn first-run-btn--primary" data-first-run="key" data-i18n="settings.firstRun.keyButton">Add a key</button>
+                </div>
+                <div class="first-run-option">
+                  <span class="first-run-title" data-i18n="settings.firstRun.toolsTitle">Work without a key</span>
+                  <span class="first-run-body" data-i18n="settings.firstRun.toolsBody">Icons, fonts, auto layout, contrast checks and other tools run right away.</span>
+                  <button type="button" class="first-run-btn" data-first-run="tools" data-i18n="settings.firstRun.toolsButton">Browse tools</button>
+                </div>
+              </div>
             </div>
           </div>
         `;
@@ -38,12 +50,6 @@ export const DEFAULT_OPENAI_MODELS = [
 
 export const DEFAULT_OLLAMA_MODELS = [
   { id: DEFAULT_OLLAMA_CHAT_MODEL, displayName: 'Llama 3.2' }
-];
-
-export const DEFAULT_ANTHROPIC_MODELS = [
-  { id: 'claude-3-5-sonnet-20241022', displayName: 'Claude 3.5 Sonnet' },
-  { id: 'claude-3-5-haiku-20241022', displayName: 'Claude 3.5 Haiku (Fast)' },
-  { id: 'claude-3-opus-20240229', displayName: 'Claude 3 Opus (Advanced)' }
 ];
 
 export const NON_AI_DIRECT_ACTIONS = new Set([
@@ -102,7 +108,7 @@ export const COMMENTS_CACHE_TTL = 60000;
 export const STICKIES_CACHE_TTL = 60000;
 export const MAX_CHAT_ARCHIVES = 30;
 
-export const ASK_BACK_GUIDANCE = `\n\nFOLLOW-UP FORMAT:\nIf you need more information or want the user to pick from options, respond with:\n[ASK_USER_BACK]\n\`\`\`json\n{\"question\":\"<your question>\",\"options\":[\"option A\",\"option B\"],\"type\":\"list|grid\"}\n\`\`\`\nUse type:"grid" for icons/visual choices, "list" (default) for text. Omit explanatory text besides the question/options.`;
+export const ASK_BACK_GUIDANCE = `\n\nFOLLOW-UP FORMAT:\nIf you need more information or want the user to pick from options, respond with:\n[ASK_USER_BACK]\n\`\`\`json\n{"question":"<your question>","options":["option A","option B"],"type":"list|grid"}\n\`\`\`\nUse type:"grid" for icons/visual choices, "list" (default) for text. Omit explanatory text besides the question/options.`;
 
 export const PLUGIN_SYSTEM_PROMPT = `You are a helpful AI assistant integrated into a Figma plugin called "Figma AI Chat". Use this capabilities reference ONLY when the user asks what you/plugin can do (capabilities, skills, features). For all other questions, answer normally and do not deflect. When sharing capabilities, respond in the user's language.
 
@@ -112,7 +118,7 @@ Plugin capabilities:
 - General design/UX/Figma Q&A; explain principles and best practices
 - Analyze exported selection data (CSS/structure/JSON) and staged/pasted images or PNGs
 - Provide design feedback, color/typography/layout guidance, token suggestions
-- Works with Gemini, OpenAI, Ollama (local), and Anthropic models; supports model selection
+- Works with Gemini, OpenAI, and Ollama (local) models; supports model selection
 
 **Agent Mode (Figma actions):**
 - Create/edit shapes, frames, sections, pages, text, auto-layout containers, and button components

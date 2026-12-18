@@ -2385,9 +2385,6 @@ export function mountHueShift(container, options = {}) {
     });
   }
 
-  function findHandleAt(x, y) {
-    return getDisplayHandleGroupAt(x, y)?.representativeIndex ?? -1;
-  }
 
   function updateOverlayCursor(x, y) {
     if (!overlayCanvas || colorMode === 'oklch' || colors.length === 0 || wheelSize <= 0) {

@@ -627,7 +627,7 @@ export const quickCreateImageTasks = [
 {
           name: 'Re-style',
           desc: 'Transform / restyle an image into a new style using AI',
-          promptTemplate: 'Re-style image: {imageStyle}{aspectRatio ? \" [Aspect Ratio: {aspectRatio}]\" : \"\"}{imageResolution ? \" [Resolution: {imageResolution}]\" : \"\"}{imageVariations ? \" [Variations: {imageVariations}]\" : \"\"}',
+          promptTemplate: 'Re-style image: {imageStyle}{aspectRatio ? " [Aspect Ratio: {aspectRatio}]" : ""}{imageResolution ? " [Resolution: {imageResolution}]" : ""}{imageVariations ? " [Variations: {imageVariations}]" : ""}',
           noSelection: true,
           directAction: 'generateImage',
           fields: [

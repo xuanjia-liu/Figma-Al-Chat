@@ -389,7 +389,6 @@ export const uiLayoutTasks = [
               ]
             }
           ],
-          directAction: 'createAdvancedGrid'
         },
 {
           name: 'Flatten structure (clean up)',

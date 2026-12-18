@@ -1,20 +1,3 @@
-export const chatInlineHandlerNames = [
-  '_addCtxVarCustom',
-  '_handleGenerateContextVars',
-  '_removeCtxVarCustom',
-  '_renderContextVarsUI',
-  '_showCtxVarAddInput',
-  '_toggleCtxVarChip',
-  'closePromptDrawer',
-  'directUIPhase1Submit',
-  'executeBatchAiReply',
-  'executeBatchReply',
-  'renderPhase2History',
-  'renderPhase2OutlineEditor',
-  'switchBatchActionTab',
-  'switchDirectUIPage'
-];
-
 export function isCapabilityQuestion(text) {
   if (!text) return false;
   const t = text.toLowerCase();

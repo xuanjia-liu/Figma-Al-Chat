@@ -1,9 +1,8 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 
 <head>
   <meta charset="UTF-8">
-  <script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
   <link rel="stylesheet" href="./ui.css">
 </head>
 
@@ -154,12 +153,14 @@
                   <span class="toggle-label" data-i18n="settings.headerMenu.aiEnabled">AI</span>
                 </label>
               </div>
-              <div class="header-settings-menu-section header-settings-ai-row" role="none">
-                <label class="audit-toggle-switch header-settings-ai-toggle">
-                  <input type="checkbox" id="headerLightModeToggle" />
-                  <span class="toggle-label" data-i18n="settings.headerMenu.lightMode">Light Mode</span>
-                </label>
-              </div>
+              <div class="header-settings-menu-section" role="none">
+            <div class="header-settings-menu-label" data-i18n="settings.theme.label">Theme</div>
+            <select class="header-settings-select" id="headerThemeSelect" data-i18n-aria-label="settings.theme.label">
+              <option value="system" data-i18n="settings.theme.system">Match Figma</option>
+              <option value="light" data-i18n="settings.theme.light">Light</option>
+              <option value="dark" data-i18n="settings.theme.dark">Dark</option>
+            </select>
+          </div>
               <div class="header-settings-menu-section" role="none">
                 <div class="setting-label-row header-settings-scale-label-row">
                   <div class="header-settings-menu-label" data-i18n="settings.appearance.uiScaleLabel">UI Scale</div>
@@ -177,7 +178,7 @@
                 </div>
                 <div class="setting-range-row header-settings-scale-row">
                   <span class="setting-range-end">80%</span>
-                  <input type="range" class="setting-range" id="headerUiScaleInput" min="80" max="150" step="5" value="100" />
+                  <input type="range" class="setting-range" id="headerUiScaleInput" data-i18n-aria-label="settings.appearance.uiScaleLabel" min="80" max="150" step="5" value="100" />
                   <span class="setting-range-end">150%</span>
                 </div>
               </div>
@@ -247,10 +248,10 @@
             <div class="slash-actions-menu" id="slashActionsMenu"></div>
             <div class="image-ref-menu" id="imageRefMenu"></div>
             <div class="chat-input-actions">
-              <div class="mode-toggle">
-                <button class="mode-btn" data-mode="ask" id="modeAskBtn">Ask</button>
-                <button class="mode-btn active" data-mode="agent" id="modeAgentBtn">Agent</button>
-                <button class="mode-btn" data-mode="audit" id="modeAuditBtn">Audit</button>
+              <div class="mode-toggle" role="group" data-i18n-aria-label="settings.a11y.mode">
+                <button type="button" class="mode-btn" data-mode="ask" id="modeAskBtn" aria-pressed="false" data-i18n="settings.mode.ask" data-i18n-title="settings.mode.askTitle">Ask</button>
+                <button type="button" class="mode-btn active" data-mode="agent" id="modeAgentBtn" aria-pressed="true" data-i18n="settings.mode.agent" data-i18n-title="settings.mode.agentTitle">Agent</button>
+                <button type="button" class="mode-btn" data-mode="audit" id="modeAuditBtn" aria-pressed="false" data-i18n="settings.mode.audit" data-i18n-title="settings.mode.auditTitle">Audit</button>
               </div>
               <button class="commands-drawer-btn" id="commandsDrawerBtn" title="Browse ready-to-use AI actions">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -258,7 +259,7 @@
                 </svg>
               </button>
               <div class="plus-menu-container">
-                <button class="plus-btn" id="plusBtn">
+                <button class="plus-btn" id="plusBtn" aria-haspopup="menu" data-i18n-title="settings.a11y.plusMenu" data-i18n-aria-label="settings.a11y.plusMenu">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M12 5v14M5 12h14" />
                   </svg>
@@ -320,7 +321,7 @@
                 </div>
               </div>
               <div class="spacer"></div>
-              <button class="chat-send-btn" id="chatSendBtn">
+              <button class="chat-send-btn" id="chatSendBtn" aria-label="Send message">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
                   <path d="m5 12 7-7 7 7" />
                   <path d="M12 19V5" />
@@ -359,11 +360,11 @@
   </div>
 
   <!-- Settings Modal -->
-  <div class="settings-modal" id="settingsModal">
+  <div class="settings-modal" id="settingsModal" role="dialog" aria-modal="true" data-i18n-aria-label="settings.modalTitle">
     <div class="settings-modal-content">
       <div class="settings-modal-header">
         <span class="settings-modal-title" data-i18n="settings.modalTitle">Settings</span>
-        <button class="settings-modal-close" id="closeSettingsBtn">
+        <button class="settings-modal-close" id="closeSettingsBtn" data-i18n-aria-label="settings.a11y.close">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M18 6L6 18M6 6l12 12" />
           </svg>
@@ -371,46 +372,47 @@
       </div>
       <div class="settings-modal-body">
         <div class="settings-layout">
-          <div class="settings-sidebar">
-            <div class="settings-menu-item active" data-category="ai">
+          <div class="settings-sidebar" role="tablist" aria-orientation="vertical" data-i18n-aria-label="settings.a11y.settingsSections">
+            <button type="button" class="settings-menu-item active" data-category="ai" id="settings-tab-ai" role="tab" aria-controls="category-ai" aria-selected="true" tabindex="0">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16">
                 <path
                   d="m12 12.001 8.073-4.625M12 12.001 3.926 7.376M12 12.001v9.25m8.073-13.875a3.17 3.17 0 0 0-1.165-1.156l-5.316-3.046a3.2 3.2 0 0 0-3.184 0L5.092 6.221c-.493.282-.89.683-1.166 1.155m16.147 0a3.14 3.14 0 0 1 .427 1.581v6.09a3.15 3.15 0 0 1-1.592 2.736l-5.316 3.046a3.2 3.2 0 0 1-1.592.422M3.926 7.376a3.14 3.14 0 0 0-.426 1.58v6.09c0 1.13.607 2.172 1.592 2.736l5.316 3.046a3.2 3.2 0 0 0 1.592.423" />
               </svg>
               <span data-i18n="settings.sidebar.models">Models</span>
-            </div>
-            <div class="settings-menu-item" data-category="export">
+            </button>
+            <button type="button" class="settings-menu-item" data-category="export" id="settings-tab-export" role="tab" aria-controls="category-export" aria-selected="false" tabindex="-1">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" />
               </svg>
               <span data-i18n="settings.sidebar.export">Export</span>
-            </div>
-            <div class="settings-menu-item" data-category="limits">
+            </button>
+            <button type="button" class="settings-menu-item" data-category="limits" id="settings-tab-limits" role="tab" aria-controls="category-limits" aria-selected="false" tabindex="-1">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16">
-                <path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6" />
+                <path d="M4.5 18.5a9.5 9.5 0 1 1 15 0M12 14l4-5" />
+                <circle cx="12" cy="14" r="1.5" />
               </svg>
               <span data-i18n="settings.sidebar.limits">Limits</span>
-            </div>
-            <div class="settings-menu-item" data-category="image-apis">
+            </button>
+            <button type="button" class="settings-menu-item" data-category="image-apis" id="settings-tab-image-apis" role="tab" aria-controls="category-image-apis" aria-selected="false" tabindex="-1">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16">
                 <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
                 <circle cx="8.5" cy="8.5" r="1.5" />
                 <path d="M21 15l-5-5L5 21" />
               </svg>
               <span data-i18n="settings.sidebar.imageApis">Image APIs</span>
-            </div>
-            <div class="settings-menu-item" data-category="figma-api">
+            </button>
+            <button type="button" class="settings-menu-item" data-category="figma-api" id="settings-tab-figma-api" role="tab" aria-controls="category-figma-api" aria-selected="false" tabindex="-1">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16">
                 <path d="M12 15V9H9a3 3 0 1 0 0 6m3 0H9m3 0v3a3 3 0 1 1-3-3" />
                 <path d="M12 11.998a3.001 3.001 0 1 1 6 .006 3.001 3.001 0 0 1-5.999-.006" />
                 <path d="M12 3h3a3 3 0 0 1 0 6h-3m0-6v6m0-6H9a3 3 0 1 0 0 6h3" />
               </svg>
               <span data-i18n="settings.sidebar.figmaApi">Figma API</span>
-            </div>
+            </button>
           </div>
           <div class="settings-main-content">
             <!-- AI Provider Category -->
-            <div class="settings-category-panel active" id="category-ai">
+            <div class="settings-category-panel active" id="category-ai" role="tabpanel" aria-labelledby="settings-tab-ai">
               <!-- Hidden elements kept for JS compatibility -->
               <select class="setting-input" id="settingsLanguageSelect" style="display:none">
                 <option value="en">English</option>
@@ -421,12 +423,11 @@
 
               <div class="settings-group-title" data-i18n="settings.ai.groupTitle">Assistant Provider</div>
               <div class="setting-item">
-                <label class="setting-label" data-i18n="settings.ai.providerLabel">Choose Assistant Mode</label>
-                <select class="setting-input" id="providerSelect">
+                <label class="setting-label" data-i18n="settings.ai.providerLabel">AI provider</label>
+                <select class="setting-input" id="providerSelect" data-i18n-aria-label="settings.ai.providerLabel">
                   <option value="gemini" data-i18n="settings.ai.providerOption.gemini">Google Gemini</option>
                   <option value="openai" data-i18n="settings.ai.providerOption.openai">OpenAI</option>
                   <option value="ollama" data-i18n="settings.ai.providerOption.ollama">Ollama (local)</option>
-                  <option value="anthropic" data-i18n="settings.ai.providerOption.anthropic">Anthropic Claude</option>
                 </select>
                 <div class="setting-hint" data-i18n="settings.ai.providerHint">Choose which assistant provider to use when AI is enabled.</div>
               </div>
@@ -439,8 +440,8 @@
                     <button class="setting-btn" id="btnTestGemini" data-test-provider="gemini" data-i18n="settings.test">Test</button>
                   </div>
                   <div class="setting-hint" data-i18n-html="settings.gemini.apiHintHtml">
-                    Get your API key from <a href="https://makersuite.google.com/app/apikey" target="_blank"
-                      style="color: var(--accent);">Google AI Studio</a>.
+                    Get your API key from <a href="https://aistudio.google.com/app/apikey" target="_blank"
+                      style="color: var(--link);">Google AI Studio</a>.
                   </div>
                 </div>
                 <div class="setting-item provider-model-setting">
@@ -475,7 +476,7 @@
                   </div>
                   <div class="setting-hint" data-i18n-html="settings.openai.apiHintHtml">
                     Get your API key from <a href="https://platform.openai.com/api-keys" target="_blank"
-                      style="color: var(--accent);">OpenAI Platform</a>.
+                      style="color: var(--link);">OpenAI Platform</a>.
                   </div>
                 </div>
                 <div class="setting-item provider-model-setting">
@@ -558,48 +559,12 @@
                 </div>
               </div>
 
-              <div class="provider-settings hidden" id="anthropicSettings">
-                <div class="setting-item provider-api-setting">
-                  <label class="setting-label" data-i18n="settings.apiKeyLabel">API Key</label>
-                  <div class="setting-input-row">
-                    <input type="password" class="setting-input" id="anthropicApiKeyInput"
-                      placeholder="Enter your Anthropic API key" data-i18n-placeholder="settings.anthropic.apiPlaceholder" />
-                    <button class="setting-btn" id="btnTestAnthropic" data-test-provider="anthropic" data-i18n="settings.test">Test</button>
-                  </div>
-                  <div class="setting-hint" data-i18n-html="settings.anthropic.apiHintHtml">
-                    Get your API key from <a href="https://console.anthropic.com/settings/keys" target="_blank"
-                      style="color: var(--accent);">Anthropic Console</a>.
-                  </div>
-                </div>
-                <div class="setting-item provider-model-setting">
-                  <label class="setting-label" data-i18n="settings.selectModelsLabel">Select Models</label>
-                  <div class="model-checklist" id="anthropicModelChecklist">
-                  </div>
-                  <div class="model-actions">
-                    <button class="model-refresh-btn" data-provider="anthropic" title="Refresh model list" data-i18n-title="settings.models.refreshTitle">
-                      <span>↻</span> <span data-i18n="settings.models.refresh">Refresh</span>
-                    </button>
-                    <button class="model-show-all-btn" data-provider="anthropic" title="Show all models" data-i18n-title="settings.models.showAllTitle">
-                      <span data-i18n="settings.models.showAll">Show All</span>
-                    </button>
-                    <span class="check-all-toggle" data-provider="anthropic" title="Check/Uncheck all" data-i18n-title="settings.models.checkAllTitle">
-                      <span class="check-all-text" data-i18n="settings.models.checkAll">Check All</span>
-                    </span>
-                  </div>
-                  <select class="setting-input hidden" id="anthropicModelSelect">
-                    <option value="claude-sonnet-4-20250514">Claude Sonnet 4 (Latest)</option>
-                    <option value="claude-3-5-sonnet-20241022">Claude 3.5 Sonnet</option>
-                    <option value="claude-3-5-haiku-20241022">Claude 3.5 Haiku (Fast)</option>
-                    <option value="claude-3-opus-20240229">Claude 3 Opus (Advanced)</option>
-                  </select>
-                </div>
-              </div>
 
             </div>
 
             <!-- Appearance Category -->
             <!-- Export Category -->
-            <div class="settings-category-panel" id="category-export">
+            <div class="settings-category-panel" id="category-export" role="tabpanel" aria-labelledby="settings-tab-export">
               <div class="settings-group-title" data-i18n="settings.export.groupTitle">Export Settings</div>
               <div class="setting-item">
                 <label class="setting-label" data-i18n="settings.export.cssGenerationLabel">CSS Generation</label>
@@ -612,7 +577,7 @@
             </div>
 
             <!-- Limits Category -->
-            <div class="settings-category-panel" id="category-limits">
+            <div class="settings-category-panel" id="category-limits" role="tabpanel" aria-labelledby="settings-tab-limits">
               <div class="settings-group-title" data-i18n="settings.limits.selectionGroupTitle">Selection Limits</div>
               <div class="setting-item">
                 <label class="setting-label" data-i18n="settings.limits.selectionSizeLabel">Selection Size Limit</label>
@@ -652,7 +617,7 @@
             </div>
 
             <!-- Image APIs Category -->
-            <div class="settings-category-panel" id="category-image-apis">
+            <div class="settings-category-panel" id="category-image-apis" role="tabpanel" aria-labelledby="settings-tab-image-apis">
               <div class="settings-group-title" data-i18n="settings.imageApis.vectorGroupTitle">Vector Generation</div>
               <div class="setting-item">
                 <label class="setting-label" data-i18n="settings.imageApis.quiverLabel">Quiver API Key</label>
@@ -660,7 +625,7 @@
                   placeholder="Enter your Quiver API key" data-i18n-placeholder="settings.imageApis.quiverPlaceholder" />
                 <div class="setting-hint" data-i18n-html="settings.imageApis.quiverHintHtml">
                   Get your API key from <a href="https://app.quiver.ai/settings/api-keys" target="_blank"
-                    style="color: var(--accent);">Quiver API Keys</a>.
+                    style="color: var(--link);">Quiver API Keys</a>.
                 </div>
               </div>
 
@@ -673,7 +638,7 @@
                 </div>
                 <div class="setting-hint" data-i18n-html="settings.imageApis.unsplashHintHtml">
                   Get your key from <a href="https://unsplash.com/oauth/applications" target="_blank"
-                    style="color: var(--accent);">Unsplash Developers</a>. Only the Access Key is needed.
+                    style="color: var(--link);">Unsplash Developers</a>. Only the Access Key is needed.
                 </div>
               </div>
 
@@ -686,7 +651,7 @@
                 </div>
                 <div class="setting-hint" data-i18n-html="settings.imageApis.pixabayHintHtml">
                   Get your key from <a href="https://pixabay.com/api/docs/" target="_blank"
-                    style="color: var(--accent);">Pixabay API Docs</a>. Free with attribution.
+                    style="color: var(--link);">Pixabay API Docs</a>. Free with attribution.
                 </div>
               </div>
 
@@ -699,13 +664,13 @@
                 </div>
                 <div class="setting-hint" data-i18n-html="settings.imageApis.pexelsHintHtml">
                   Get your key from <a href="https://www.pexels.com/api/" target="_blank"
-                    style="color: var(--accent);">Pexels API</a>. Free with attribution.
+                    style="color: var(--link);">Pexels API</a>. Free with attribution.
                 </div>
               </div>
             </div>
 
             <!-- Figma API Category -->
-            <div class="settings-category-panel" id="category-figma-api">
+            <div class="settings-category-panel" id="category-figma-api" role="tabpanel" aria-labelledby="settings-tab-figma-api">
               <div class="settings-group-title" data-i18n="settings.figma.groupTitle">Figma REST API</div>
               <div class="setting-item">
                 <label class="setting-label" data-i18n="settings.figma.tokenLabel">Personal Access Token</label>
@@ -716,7 +681,7 @@
                 </div>
                 <div class="setting-hint" data-i18n-html="settings.figma.tokenHintHtml">
                   Get your token from <a href="https://www.figma.com/developers/api#access-tokens" target="_blank"
-                    style="color: var(--accent);">Figma Account Settings</a>. Required for Comments API.
+                    style="color: var(--link);">Figma Account Settings</a>. Required for Comments API.
                 </div>
               </div>
               <div class="setting-item">
@@ -773,7 +738,7 @@
     <div class="add-option-modal-content">
       <div class="add-option-modal-header">
         <span class="settings-modal-title" id="addOptionModalTitle" data-i18n-action="actions.modal.addCustomOption">Add Custom Option</span>
-        <button class="add-option-modal-close" id="closeAddOptionBtn">
+        <button class="add-option-modal-close" id="closeAddOptionBtn" data-i18n-aria-label="settings.a11y.close">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M18 6L6 18M6 6l12 12" />
           </svg>
@@ -849,7 +814,7 @@
     <div class="custom-quick-action-modal-content">
       <div class="custom-quick-action-modal-header">
         <span class="settings-modal-title" id="customQuickActionModalTitle" data-i18n-action="actions.customQuickAction.modal.addTitle">Add Custom Quick Action</span>
-        <button class="custom-quick-action-modal-close" id="closeCustomQuickActionBtn">
+        <button class="custom-quick-action-modal-close" id="closeCustomQuickActionBtn" data-i18n-aria-label="settings.a11y.close">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M18 6L6 18M6 6l12 12" />
           </svg>
@@ -1001,7 +966,7 @@
     <div class="audit-modal-content">
       <div class="audit-modal-header">
         <span class="audit-modal-title" data-i18n-action="aux.audit.title">UI/UX Audit Settings</span>
-        <button class="audit-modal-close" id="closeAuditBtn">
+        <button class="audit-modal-close" id="closeAuditBtn" data-i18n-aria-label="settings.a11y.close">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M18 6L6 18M6 6l12 12" />
           </svg>
@@ -1209,7 +1174,7 @@
           </div>
           <div class="audit-colors-grid">
             <div class="audit-color-item" draggable="true" data-color-role="primary">
-              <label class="audit-color-label" data-i18n-action="aux.audit.colorPrimary">Primary</label>
+              <label class="audit-color-label" id="auditColorPrimaryLabel" data-i18n-action="aux.audit.colorPrimary">Primary</label>
               <div class="audit-color-input-wrapper">
                 <div class="audit-color-drag-handle" title="Drag to swap with another color" data-i18n-action-title="aux.audit.colorSwapTitle">
                   <svg viewBox="0 0 24 24" fill="currentColor">
@@ -1221,8 +1186,8 @@
                     <circle cx="15" cy="18" r="1.5" />
                   </svg>
                 </div>
-                <input type="color" class="audit-color-picker" id="auditColorPrimary" value="#0E91EF" />
-                <input type="text" class="audit-color-hex" id="auditColorPrimaryHex" value="#0E91EF" />
+                <input type="color" class="audit-color-picker" id="auditColorPrimary" aria-labelledby="auditColorPrimaryLabel" value="#0E91EF" />
+                <input type="text" class="audit-color-hex" id="auditColorPrimaryHex" aria-labelledby="auditColorPrimaryLabel" value="#0E91EF" />
                 <button class="audit-pick-btn" data-color-target="primary" title="Use selected element's fill" data-i18n-action-title="actions.color.useSelectionFill">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z" />
@@ -1231,7 +1196,7 @@
               </div>
             </div>
             <div class="audit-color-item" draggable="true" data-color-role="secondary">
-              <label class="audit-color-label" data-i18n-action="aux.audit.colorSecondary">Secondary</label>
+              <label class="audit-color-label" id="auditColorSecondaryLabel" data-i18n-action="aux.audit.colorSecondary">Secondary</label>
               <div class="audit-color-input-wrapper">
                 <div class="audit-color-drag-handle" title="Drag to swap with another color" data-i18n-action-title="aux.audit.colorSwapTitle">
                   <svg viewBox="0 0 24 24" fill="currentColor">
@@ -1243,8 +1208,8 @@
                     <circle cx="15" cy="18" r="1.5" />
                   </svg>
                 </div>
-                <input type="color" class="audit-color-picker" id="auditColorSecondary" value="#6B7280" />
-                <input type="text" class="audit-color-hex" id="auditColorSecondaryHex" value="#6B7280" />
+                <input type="color" class="audit-color-picker" id="auditColorSecondary" aria-labelledby="auditColorSecondaryLabel" value="#6B7280" />
+                <input type="text" class="audit-color-hex" id="auditColorSecondaryHex" aria-labelledby="auditColorSecondaryLabel" value="#6B7280" />
                 <button class="audit-pick-btn" data-color-target="secondary" title="Use selected element's fill" data-i18n-action-title="actions.color.useSelectionFill">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z" />
@@ -1253,7 +1218,7 @@
               </div>
             </div>
             <div class="audit-color-item" draggable="true" data-color-role="error">
-              <label class="audit-color-label" data-i18n-action="aux.audit.colorError">Error</label>
+              <label class="audit-color-label" id="auditColorErrorLabel" data-i18n-action="aux.audit.colorError">Error</label>
               <div class="audit-color-input-wrapper">
                 <div class="audit-color-drag-handle" title="Drag to swap with another color" data-i18n-action-title="aux.audit.colorSwapTitle">
                   <svg viewBox="0 0 24 24" fill="currentColor">
@@ -1265,8 +1230,8 @@
                     <circle cx="15" cy="18" r="1.5" />
                   </svg>
                 </div>
-                <input type="color" class="audit-color-picker" id="auditColorError" value="#EF4444" />
-                <input type="text" class="audit-color-hex" id="auditColorErrorHex" value="#EF4444" />
+                <input type="color" class="audit-color-picker" id="auditColorError" aria-labelledby="auditColorErrorLabel" value="#EF4444" />
+                <input type="text" class="audit-color-hex" id="auditColorErrorHex" aria-labelledby="auditColorErrorLabel" value="#EF4444" />
                 <button class="audit-pick-btn" data-color-target="error" title="Use selected element's fill" data-i18n-action-title="actions.color.useSelectionFill">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z" />
@@ -1275,7 +1240,7 @@
               </div>
             </div>
             <div class="audit-color-item" draggable="true" data-color-role="warning">
-              <label class="audit-color-label" data-i18n-action="aux.audit.colorWarning">Warning</label>
+              <label class="audit-color-label" id="auditColorWarningLabel" data-i18n-action="aux.audit.colorWarning">Warning</label>
               <div class="audit-color-input-wrapper">
                 <div class="audit-color-drag-handle" title="Drag to swap with another color" data-i18n-action-title="aux.audit.colorSwapTitle">
                   <svg viewBox="0 0 24 24" fill="currentColor">
@@ -1287,8 +1252,8 @@
                     <circle cx="15" cy="18" r="1.5" />
                   </svg>
                 </div>
-                <input type="color" class="audit-color-picker" id="auditColorWarning" value="#F59E0B" />
-                <input type="text" class="audit-color-hex" id="auditColorWarningHex" value="#F59E0B" />
+                <input type="color" class="audit-color-picker" id="auditColorWarning" aria-labelledby="auditColorWarningLabel" value="#F59E0B" />
+                <input type="text" class="audit-color-hex" id="auditColorWarningHex" aria-labelledby="auditColorWarningLabel" value="#F59E0B" />
                 <button class="audit-pick-btn" data-color-target="warning" title="Use selected element's fill" data-i18n-action-title="actions.color.useSelectionFill">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z" />
@@ -1297,7 +1262,7 @@
               </div>
             </div>
             <div class="audit-color-item" draggable="true" data-color-role="success">
-              <label class="audit-color-label" data-i18n-action="aux.audit.colorSuccess">Success</label>
+              <label class="audit-color-label" id="auditColorSuccessLabel" data-i18n-action="aux.audit.colorSuccess">Success</label>
               <div class="audit-color-input-wrapper">
                 <div class="audit-color-drag-handle" title="Drag to swap with another color" data-i18n-action-title="aux.audit.colorSwapTitle">
                   <svg viewBox="0 0 24 24" fill="currentColor">
@@ -1309,8 +1274,8 @@
                     <circle cx="15" cy="18" r="1.5" />
                   </svg>
                 </div>
-                <input type="color" class="audit-color-picker" id="auditColorSuccess" value="#10B981" />
-                <input type="text" class="audit-color-hex" id="auditColorSuccessHex" value="#10B981" />
+                <input type="color" class="audit-color-picker" id="auditColorSuccess" aria-labelledby="auditColorSuccessLabel" value="#10B981" />
+                <input type="text" class="audit-color-hex" id="auditColorSuccessHex" aria-labelledby="auditColorSuccessLabel" value="#10B981" />
                 <button class="audit-pick-btn" data-color-target="success" title="Use selected element's fill" data-i18n-action-title="actions.color.useSelectionFill">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z" />
@@ -1329,13 +1294,13 @@
   </div>
 
   <!-- Toast Notification -->
-  <div class="toast" id="toast">
+  <div class="toast" id="toast" role="status" aria-live="polite">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
       <path d="M22 11.08V12a10 10 0 11-5.93-9.14" />
       <path d="M22 4L12 14.01l-3-3" />
     </svg>
     <span id="toastMessage">Settings saved!</span>
-    <button class="toast-close" id="toastCloseBtn">
+    <button class="toast-close" id="toastCloseBtn" data-i18n-aria-label="settings.a11y.close">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
         <path d="M18 6L6 18M6 6l12 12" />
       </svg>
@@ -1345,7 +1310,7 @@
   <!-- Image Preview Modal -->
   <div class="image-preview-modal" id="imagePreviewModal">
     <div class="image-preview-content">
-      <button class="image-preview-close" id="imagePreviewClose">
+      <button class="image-preview-close" id="imagePreviewClose" data-i18n-aria-label="settings.a11y.close">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <path d="M18 6L6 18M6 6l12 12" />
         </svg>
@@ -1358,9 +1323,9 @@
   <div class="commands-drawer-overlay" id="commandsDrawerOverlay"></div>
 
   <!-- Commands Drawer -->
-  <div class="commands-drawer" id="commandsDrawer">
+  <div class="commands-drawer" id="commandsDrawer" role="dialog" aria-labelledby="commandsDrawerTitle">
     <div class="commands-drawer-header">
-      <span class="commands-drawer-title">Quick Actions</span>
+      <span class="commands-drawer-title" id="commandsDrawerTitle">Quick Actions</span>
       <div class="commands-drawer-search">
         <input type="text" id="commandsSearch" placeholder="Search actions..." />
       </div>
@@ -1397,11 +1362,13 @@
               <span class="toggle-label" data-i18n="settings.headerMenu.aiEnabled">AI</span>
             </label>
           </div>
-          <div class="header-settings-menu-section header-settings-ai-row" role="none">
-            <label class="audit-toggle-switch header-settings-ai-toggle">
-              <input type="checkbox" id="drawerLightModeToggle" />
-              <span class="toggle-label" data-i18n="settings.headerMenu.lightMode">Light Mode</span>
-            </label>
+          <div class="header-settings-menu-section" role="none">
+            <div class="header-settings-menu-label" data-i18n="settings.theme.label">Theme</div>
+            <select class="header-settings-select" id="drawerThemeSelect" data-i18n-aria-label="settings.theme.label">
+              <option value="system" data-i18n="settings.theme.system">Match Figma</option>
+              <option value="light" data-i18n="settings.theme.light">Light</option>
+              <option value="dark" data-i18n="settings.theme.dark">Dark</option>
+            </select>
           </div>
           <div class="header-settings-menu-section" role="none">
             <div class="setting-label-row header-settings-scale-label-row">
@@ -1420,7 +1387,7 @@
             </div>
             <div class="setting-range-row header-settings-scale-row">
               <span class="setting-range-end">80%</span>
-              <input type="range" class="setting-range" id="drawerUiScaleInput" min="80" max="150" step="5" value="100" />
+              <input type="range" class="setting-range" id="drawerUiScaleInput" data-i18n-aria-label="settings.appearance.uiScaleLabel" min="80" max="150" step="5" value="100" />
               <span class="setting-range-end">150%</span>
             </div>
           </div>
@@ -1429,23 +1396,26 @@
             data-i18n="settings.headerMenu.allSettings">Settings</button>
         </div>
       </div>
-      <button class="commands-drawer-close" id="commandsDrawerClose">
+      <button class="commands-drawer-close" id="commandsDrawerClose" data-i18n-aria-label="settings.a11y.close">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <path d="M18 6L6 18M6 6l12 12" />
         </svg>
       </button>
     </div>
     <div class="commands-drawer-body">
-      <div class="commands-sidebar" id="commandsSidebar">
+      <div class="commands-sidebar" id="commandsSidebar" role="group" data-i18n-aria-label="settings.a11y.actionCategories">
       </div>
-      <div class="commands-content" id="commandsContent">
+      <div class="commands-main">
+        <div class="commands-content" id="commandsContent">
+        </div>
+        <div class="commands-legend" id="commandsLegend"></div>
       </div>
     </div>
   </div>
 
   <!-- Custom Prompt Drawer (for actions needing user input) -->
   <div class="prompt-drawer-overlay" id="promptDrawerOverlay"></div>
-  <div class="prompt-drawer" id="promptDrawer">
+  <div class="prompt-drawer" id="promptDrawer" role="dialog" aria-labelledby="promptDrawerTitle">
     <div class="prompt-drawer-header">
       <div class="prompt-drawer-title">
         <span class="prompt-drawer-title-icon" id="promptDrawerIcon"></span>
@@ -1462,7 +1432,7 @@
             <rect x="4" y="4" width="16" height="16" rx="2" />
           </svg>
         </button>
-        <button class="prompt-drawer-icon-btn" id="promptDrawerClose">
+        <button class="prompt-drawer-icon-btn" id="promptDrawerClose" data-i18n-aria-label="settings.a11y.close">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M18 6L6 18M6 6l12 12" />
           </svg>
@@ -1517,7 +1487,7 @@
                   </div>
                 </div>
                 <button type="button" class="stock-photo-itunes-gallery__close" id="stockPhotoItunesGalleryClose"
-                  aria-label="">
+                  data-i18n-aria-label="settings.a11y.close">
                   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                     <path d="M18 6L6 18M6 6l12 12"/>
                   </svg>
@@ -1684,7 +1654,7 @@
     <div class="comments-quick-modal-content" style="max-width: 400px;">
       <div class="comments-quick-modal-header">
         <h3 class="comments-quick-modal-title" data-i18n-action="aux.reply.title">Manage Reply Templates</h3>
-        <button class="comments-quick-modal-close" onclick="closeReplyTemplateManager()">
+        <button class="comments-quick-modal-close" onclick="closeReplyTemplateManager()" data-i18n-aria-label="settings.a11y.close">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M18 6L6 18M6 6l12 12" />
           </svg>
@@ -1743,7 +1713,7 @@
             </svg>
             <span data-i18n-action="aux.code.copy">Copy</span>
           </button>
-          <button class="code-editor-modal-close" id="closeCodeEditorBtn">
+          <button class="code-editor-modal-close" id="closeCodeEditorBtn" data-i18n-aria-label="settings.a11y.close">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <line x1="18" y1="6" x2="6" y2="18" />
               <line x1="6" y1="6" x2="18" y2="18" />
@@ -1753,7 +1723,7 @@
       </div>
       <div class="code-editor-modal-body">
         <div class="code-editor-wrapper" id="codeEditorWrapper">
-          <textarea class="code-editor-textarea" id="codeEditorTextarea" spellcheck="false"></textarea>
+          <textarea class="code-editor-textarea" id="codeEditorTextarea" data-i18n-aria-label="settings.a11y.codeEditor" spellcheck="false"></textarea>
           <pre class="code-editor-highlight" id="codeEditorHighlight"
             aria-hidden="true"><code id="codeEditorHighlightCode"></code></pre>
           <!-- Selection context toolbar -->

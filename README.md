@@ -90,7 +90,7 @@ Context modes are defined in `ui/config/agent-data.js` and referenced by task de
 
 ## Feature Areas
 
-- **AI providers**: Gemini, OpenAI, Ollama-compatible local endpoints, and Anthropic. Defaults and model lists live in `ui/state.js`; user settings are persisted from `code.ts`.
+- **AI providers**: Gemini, OpenAI, and Ollama-compatible local endpoints. Defaults and model lists live in `ui/state.js`; user settings are persisted from `code.ts`.
 - **Ask mode**: sends user text, selected design context, staged images, and exported code attachments to the selected provider.
 - **Agent mode**: builds quick actions from `ui/features/agent/tasks/`, assembles selection context, asks the model for commands, parses command JSON, and sends it to `execute-commands`.
 - **Audit mode**: uses presets from `ui/config/audit-config.js` to generate structured design reviews.
@@ -116,7 +116,6 @@ External services used by the plugin include:
 
 - Gemini API
 - OpenAI API
-- Anthropic API
 - Ollama or other local OpenAI-compatible endpoints
 - Google Translate and Google Fonts metadata
 - Figma REST API for comments

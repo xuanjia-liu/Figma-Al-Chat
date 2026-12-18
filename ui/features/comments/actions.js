@@ -11,6 +11,7 @@ export function createCommentsActionHandlers({
   addMessage,
   sendToAI,
   cachedNodeNames,
+  tu,
 }) {
   async function summarizeCommentsFromDrawer(getFilteredCommentsForSummarize) {
     const { filteredComments, threads } = getFilteredCommentsForSummarize();
@@ -52,59 +53,34 @@ ${commentsList}`;
     await sendMessage();
   }
 
-  async function solveCommentWithAI(commentId, text, btn) {
-    if (btn) {
-      btn.classList.add('loading');
-    }
-    window.solvingCommentId = commentId;
+  /**
+   * Prepares the request and leaves sending to the user: the prompt contains text written by
+   * whoever left the comment, and agent mode can edit the canvas.
+   */
+  function solveCommentWithAI(commentId, text) {
+    closePromptDrawer();
     setMode('agent');
 
     const { figmaComments } = getState();
     const comment = figmaComments.find(c => c.id === commentId);
     const commentText = text || (comment ? comment.message : 'this comment');
-    const nodeName = (comment && comment.client_meta?.node_id && cachedNodeNames[comment.client_meta.node_id]) || 'this design area';
-    const prompt = `Solve this design feedback comment on "${nodeName}": "${commentText}"`;
+    const nodeId = comment?.client_meta?.node_id;
+    const nodeName = (nodeId && cachedNodeNames[nodeId]) || 'this design area';
 
-    chatInput.value = prompt;
+    chatInput.value = `Solve this design feedback comment on "${nodeName}": "${commentText}"`;
     chatInput.style.height = 'auto';
     chatInput.style.height = `${chatInput.scrollHeight}px`;
-    chatInput.focus();
     chatInput.dispatchEvent(new Event('input'));
+    chatInput.focus();
+    window.solvingCommentId = commentId;
 
-    if (comment && comment.client_meta && comment.client_meta.node_id) {
-      const nodeId = comment.client_meta.node_id;
+    if (nodeId) {
       const nodeOffset = comment.client_meta.node_offset || null;
       parent.postMessage({ pluginMessage: { type: 'navigate-to-node', nodeId, nodeOffset } }, '*');
-
-      let resolved = false;
-      const onMessage = (event) => {
-        if (resolved) return;
-        const msg = event.data?.pluginMessage;
-        if (!msg) return;
-        if (msg.type === 'navigate-success' || msg.type === 'selection-changed') {
-          resolved = true;
-          window.removeEventListener('message', onMessage);
-          clearTimeout(fallbackTimer);
-          setTimeout(() => sendMessage(), 150);
-        }
-      };
-      window.addEventListener('message', onMessage);
-      const fallbackTimer = setTimeout(() => {
-        if (!resolved) {
-          resolved = true;
-          window.removeEventListener('message', onMessage);
-          console.warn('[Solve] Node selection timed out, sending anyway');
-          sendMessage();
-        }
-      }, 1500);
-    } else {
-      sendMessage();
     }
+    showToast(tu('actions.comments.review.solveReady'), 'info');
   }
 
-  async function handleListAllComments() {
-    // Intentionally empty: handled by opening the prompt drawer comments field.
-  }
 
   async function handleSummarizeComments(actionName, actionIcon, values = {}) {
     try {
@@ -207,7 +183,7 @@ Please provide:
 Please provide the final summary and all accompanying descriptions in the same language as the majority of the comments above (e.g., if the comments are in Japanese, provide the summary in Japanese).
 
 IMPORTANT: When referring to a specific comment that is attached to a node in your summary, use this EXACT format to create a clickable navigation link: [Author Name: Index]{nodeId}
-Example: \"As mentioned in [Jane Doe: 3]{123:456}, we should...\"`;
+Example: "As mentioned in [Jane Doe: 3]{123:456}, we should..."`;
 
       const userMessage = commentScope === 'selection'
         ? `Summarize comments on selected nodes (${commentsToSummarize.length} comments)`
@@ -223,7 +199,6 @@ Example: \"As mentioned in [Jane Doe: 3]{123:456}, we should...\"`;
   return {
     summarizeCommentsFromDrawer,
     solveCommentWithAI,
-    handleListAllComments,
     handleSummarizeComments,
   };
 }

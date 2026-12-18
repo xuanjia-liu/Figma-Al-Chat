@@ -1352,13 +1352,6 @@ export function mountGoogleFontPreview(container, { tu, showToast, canUseSemanti
     }
   }
 
-  function clearAiSearchState({ keepQuery = true } = {}) {
-    aiSearchNonce += 1;
-    state.aiSearchPending = false;
-    state.aiResults = null;
-    state.aiLastQuery = keepQuery ? state.aiLastQuery : '';
-    updateAiSearchUi();
-  }
 
   function invalidateAiResults() {
     if (!state.aiSearchPending && !state.aiResults && !state.aiLastQuery) return;

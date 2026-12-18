@@ -1,5 +1,4 @@
 import {
-  DEFAULT_ANTHROPIC_MODELS,
   DEFAULT_GEMINI_MODELS,
   DEFAULT_OLLAMA_MODELS,
   DEFAULT_OPENAI_MODELS,
@@ -14,6 +13,5 @@ export function createInitialModelMetadata() {
     gemini: toMetadata(DEFAULT_GEMINI_MODELS),
     openai: toMetadata(DEFAULT_OPENAI_MODELS),
     ollama: toMetadata(DEFAULT_OLLAMA_MODELS),
-    anthropic: toMetadata(DEFAULT_ANTHROPIC_MODELS),
   };
 }

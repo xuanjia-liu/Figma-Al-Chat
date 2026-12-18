@@ -1,9 +1,9 @@
 import { exposeGlobals, postPluginMessage } from './bridge.js';
 import { byId, query } from './dom.js';
+import { escapeHtml, jsStringAttr, safeLinkUrl, sanitizeHtml } from './utils/html.js';
 import {
   ASK_BACK_GUIDANCE,
   COMMENTS_CACHE_TTL,
-  DEFAULT_ANTHROPIC_MODELS,
   DEFAULT_GEMINI_CHAT_MODEL,
   DEFAULT_GEMINI_MODELS,
   DEFAULT_GEMINI_TITLE_MODEL,
@@ -22,18 +22,16 @@ import {
   STICKIES_CACHE_TTL,
   baseImageDimensions,
 } from './state.js';
-import { chatInlineHandlerNames, isCapabilityQuestion } from './features/chat.js';
+import { isCapabilityQuestion } from './features/chat.js';
 import { createCommentsActionHandlers } from './features/comments/actions.js';
 import { createCommentsApi } from './features/comments/api.js';
 import { createCommentsDrawerHelpers } from './features/comments/drawer.js';
-import { commentsInlineHandlerNames } from './features/comments/index.js';
-import { stylesInlineHandlerNames } from './features/styles/index.js';
 import { createStickiesActionHandlers } from './features/stickies/actions.js';
 import { createStickiesApi } from './features/stickies/api.js';
 import { createStickiesDrawerHelpers } from './features/stickies/drawer.js';
-import { stickiesInlineHandlerNames } from './features/stickies/index.js';
-import { historyInlineHandlerNames } from './features/history.js';
 import { createInitialModelMetadata } from './features/models.js';
+import { classifyAiError, createAiHttpError } from './features/ai-errors.js';
+import { findCommandsToReview, indexKnownNodes } from './features/agent/command-review.js';
 import {
   actionIcons,
   buildQuickActionsList,
@@ -56,7 +54,6 @@ import {
   RE_STYLE_PRESETS,
   SMART_RENAME_PROMPT_PRESETS,
   STYLE_CATEGORIES,
-  STYLE_DEFAULT_TOKENS,
   UX_GUIDELINES,
 } from './config/agent-data.js';
 import lineiconsFreeGlyphsJson from './data/lineicons-free-glyphs.json';
@@ -73,7 +70,9 @@ import {
   getExactTranslationVariantsForSearch,
   getLocalizedActionText,
 } from './i18n/actions.js';
+import { localizeMessage } from './i18n/messages.js';
 import { optimize as optimizeSvg } from 'svgo/browser';
+import * as THREE from 'three';
 
     /** Ollama model ids that show a "Local" badge in the assistant model menu (extend as needed). */
     const OLLAMA_LOCAL_BADGE_MODEL_IDS = new Set(['gemma4:26b']);
@@ -105,7 +104,7 @@ import { optimize as optimizeSvg } from 'svgo/browser';
 
       if (!quickActionHasFields(task)) {
         badges.push(`
-          <span class="quick-action-badge quick-action-badge--immediate${compact ? ' quick-action-badge--compact' : ''}" title="Runs immediately">
+          <span class="quick-action-badge quick-action-badge--immediate${compact ? ' quick-action-badge--compact' : ''}" title="${escapeHtml(tu('actions.commands.runsImmediately'))}">
             ${quickActionImmediateBadgeIcon}
           </span>
         `);
@@ -114,14 +113,12 @@ import { optimize as optimizeSvg } from 'svgo/browser';
       return badges.join('');
     }
 
-    // State
-    let currentPreviewData = null;
-    let currentPreviewType = null;
     let chatHistory = [];
     let currentMode = 'ask';
     let selectedProvider = 'gemini';
     let aiOffMode = false;
     let lightMode = false;
+    let themePreference = null;
     let currentUiScale = 100;
     /** When set (scale factor 0.8–1.5), the header quick-settings menu stays visually at this scale while the user drags the header UI scale slider. */
     let headerMenuScaleLock = null;
@@ -134,18 +131,16 @@ import { optimize as optimizeSvg } from 'svgo/browser';
     let ollamaModel = DEFAULT_OLLAMA_CHAT_MODEL;
     /** When true, Ollama is listed in the header assistant model menu without an API key; Gemma 4 26B appears when enabled below. */
     let ollamaShowLocalModelsInAssistantMenu = true;
-    let anthropicApiKey = '';
-    let anthropicModel = 'claude-3-5-sonnet-20241022';
     let currentSettingsLocale = DEFAULT_SETTINGS_LOCALE;
     let enabledModels = {
       gemini: [],
       openai: [],
-      ollama: [],
-      anthropic: []
+      ollama: []
     };
     // Store model metadata (displayName, description, etc.) by provider and model ID
     let modelMetadata = createInitialModelMetadata();
     let currentAbortController = null;
+    let chatSession = 0; // Changes whenever another chat is opened, so late work can tell it is stale.
     let hoveredPromptImageUpload = null; // Track hovered image upload for paste support
     window.solvingCommentId = null; // Track specific comment being solved
 
@@ -523,6 +518,7 @@ import { optimize as optimizeSvg } from 'svgo/browser';
 
     function applySettingsLocale(locale) {
       currentSettingsLocale = normalizeSettingsLocale(locale);
+      document.documentElement.lang = currentSettingsLocale;
 
       document.querySelectorAll('[data-i18n]').forEach((element) => {
         element.textContent = t(element.dataset.i18n);
@@ -610,7 +606,7 @@ import { optimize as optimizeSvg } from 'svgo/browser';
         if (el) el.title = tu(key);
       });
 
-      ['gemini', 'openai', 'anthropic'].forEach((provider) => {
+      ['gemini', 'openai'].forEach((provider) => {
         updateShowAllButtonLabel(provider);
         updateCheckAllToggle(provider);
       });
@@ -823,7 +819,7 @@ import { optimize as optimizeSvg } from 'svgo/browser';
           const chip = document.createElement('button');
           chip.className = 'placeholder-popover-chip';
           const imgRef = img.ref;
-          chip.innerHTML = `<img src="${img.src}" style="width:14px;height:14px;border-radius:2px;object-fit:cover;"> <span>${imgRef}</span>`;
+          chip.innerHTML = `<img src="${escapeHtml(img.src)}" alt="" style="width:14px;height:14px;border-radius:2px;object-fit:cover;"> <span>${escapeHtml(imgRef)}</span>`;
           chip.title = `Add ${imgRef} reference`;
           chip.onclick = () => {
             const start = input.selectionStart;
@@ -1040,7 +1036,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
     let pexelsApiKey = '';
     let figmaFileKey = ''; // Current file key for Figma API calls
     let figmaCurrentPageId = ''; // Current page ID for filtering
-    let figmaFileInfo = null; // Cached file info from plugin
     let figmaComments = []; // Loaded comments from Figma API
     let currentCommentsScope = 'all'; // 'all' (File), 'page' (This page), 'selection' (Selection)
     let commentNodePageMap = new Map(); // nodeId -> pageId mapping for filtering
@@ -1054,7 +1049,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
     let componentInventoryCache = new Map();
     let componentsIncludeNestedInstances = false;
     let componentsIncludeHiddenInstances = false;
-    let componentsInventoryLoading = false;
     let componentsSearchQuery = '';
     let componentsSourceFilter = 'all';
     let componentsGroupingMode = 'set';
@@ -1065,6 +1059,7 @@ import { optimize as optimizeSvg } from 'svgo/browser';
     let figmaCurrentUser = null; // Current user info from Figma API (handle, id, etc.)
     let stagedAttachments = []; // Shared attachment staging before sending
     let settingsLoaded = false;
+    let pendingLaunchActionName = null;
     let settingsDirty = false;
     let settingsBaseline = null;
     let lastSavedSettings = null;
@@ -1299,7 +1294,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
         case 'gemini': return geminiApiKey;
         case 'openai': return openaiApiKey;
         case 'ollama': return ollamaApiKey;
-        case 'anthropic': return anthropicApiKey;
         default: return '';
       }
     }
@@ -1357,6 +1351,11 @@ import { optimize as optimizeSvg } from 'svgo/browser';
 
     function fetchOllamaViaPlugin(url, init = {}) {
       return new Promise((resolve, reject) => {
+        const signal = init && init.signal;
+        if (signal?.aborted) {
+          reject(new DOMException('Stopped by user', 'AbortError'));
+          return;
+        }
         const requestId = `ollama-${Date.now()}-${Math.random().toString(36).slice(2)}`;
         const timeoutId = setTimeout(() => {
           if (ollamaProxyPending.has(requestId)) {
@@ -1364,6 +1363,12 @@ import { optimize as optimizeSvg } from 'svgo/browser';
             reject(new Error('Ollama request timed out'));
           }
         }, 120000);
+        // The sandbox fetch itself can't be cancelled, so drop its late answer.
+        signal?.addEventListener('abort', () => {
+          if (!ollamaProxyPending.delete(requestId)) return;
+          clearTimeout(timeoutId);
+          reject(new DOMException('Stopped by user', 'AbortError'));
+        }, { once: true });
         ollamaProxyPending.set(requestId, {
           settle(resultMsg) {
             if (resultMsg.error != null && resultMsg.status === undefined) {
@@ -1457,7 +1462,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
         case 'gemini': return !!geminiApiKey;
         case 'openai': return hasOpenAiCredentialsForChat();
         case 'ollama': return hasOllamaCredentialsForChat();
-        case 'anthropic': return !!anthropicApiKey;
         default: return false;
       }
     }
@@ -1509,28 +1513,15 @@ import { optimize as optimizeSvg } from 'svgo/browser';
       return NON_AI_LOCAL_TASKS.has(name);
     }
 
-    function isTaskAvailableInAiOff(task, fallbackName = '') {
-      if (!isAiOffModeEnabled()) return true;
+    function canTaskRunWithoutAi(task, fallbackName = '') {
       const name = fallbackName || task?.name || '';
-      if (name === 'Translate text' || name === 'Translate naming') {
-        return true;
-      }
-      if (isQuickActionAllowedInAiOff(task)) {
-        return true;
-      }
-      return isLocalTaskAllowedInAiOff(name);
+      if (name === 'Translate text' || name === 'Translate naming') return true;
+      if (isLocalTaskAllowedInAiOff(name) || isLocalTaskAllowedInAiOff(task)) return true;
+      return !!task?.directAction && isDirectActionAllowedInAiOff(task.directAction);
     }
 
-    function isQuickActionAllowedInAiOff(task) {
-      if (!isAiOffModeEnabled()) return true;
-      if (!task) return false;
-      if (isLocalTaskAllowedInAiOff(task)) {
-        return true;
-      }
-      if (task.directAction) {
-        return isDirectActionAllowedInAiOff(task.directAction);
-      }
-      return false;
+    function isTaskAvailableInAiOff(task, fallbackName = '') {
+      return !isAiOffModeEnabled() || canTaskRunWithoutAi(task, fallbackName);
     }
 
     function updateAiOffUiState() {
@@ -1624,6 +1615,7 @@ import { optimize as optimizeSvg } from 'svgo/browser';
 
       let response = await fetch(modelUrl, {
         method: 'POST',
+        signal: options.signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestBody)
       });
@@ -1654,6 +1646,7 @@ import { optimize as optimizeSvg } from 'svgo/browser';
 
           response = await fetch(modelUrl, {
             method: 'POST',
+            signal: options.signal,
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(retryBody)
           });
@@ -1737,10 +1730,10 @@ import { optimize as optimizeSvg } from 'svgo/browser';
 
     // List available image generation models from Gemini/OpenAI API
     // Filters models by supportedGenerationMethods, description, and displayName for image-related keywords
-    let cachedImageModelsByProvider = { gemini: null, openai: null, ollama: null, anthropic: null };
-    let imageModelsPromisesByProvider = { gemini: null, openai: null, ollama: null, anthropic: null };
-    let cachedChatModelsByProvider = { gemini: null, openai: null, ollama: null, anthropic: null };
-    let chatModelsPromisesByProvider = { gemini: null, openai: null, ollama: null, anthropic: null };
+    let cachedImageModelsByProvider = { gemini: null, openai: null, ollama: null };
+    let imageModelsPromisesByProvider = { gemini: null, openai: null, ollama: null };
+    let cachedChatModelsByProvider = { gemini: null, openai: null, ollama: null };
+    let chatModelsPromisesByProvider = { gemini: null, openai: null, ollama: null };
     let openaiChatModelsListKey = '';
     let ollamaChatModelsListKey = '';
 
@@ -2135,58 +2128,14 @@ import { optimize as optimizeSvg } from 'svgo/browser';
       return body;
     }
 
-    function getAnthropicDescription(modelId) {
-      if (modelId.includes('claude-3-5-sonnet')) return 'Most intelligent Claude model with breakthrough speed.';
-      if (modelId.includes('claude-3-5-haiku')) return 'Fastest Claude model for near-instant responses.';
-      if (modelId.includes('claude-3-opus')) return 'Most powerful model for highly complex tasks.';
-      if (modelId.includes('claude-3-sonnet')) return 'Balanced intelligence and speed model.';
-      if (modelId.includes('claude-3-haiku')) return 'Fast, cost-effective model for high-volume tasks.';
-      return '';
-    }
-
-    async function listAnthropicModels(apiKey) {
-      if (cachedChatModelsByProvider.anthropic) return cachedChatModelsByProvider.anthropic;
-      if (chatModelsPromisesByProvider.anthropic) return chatModelsPromisesByProvider.anthropic;
-
-      chatModelsPromisesByProvider.anthropic = (async () => {
-        const resp = await fetch('https://api.anthropic.com/v1/models', {
-          headers: {
-            'x-api-key': apiKey,
-            'anthropic-version': '2023-06-01',
-            'content-type': 'application/json'
-          }
-        });
-        if (!resp.ok) {
-          const err = await resp.json().catch(() => ({}));
-          throw new Error(err.error?.message || 'Failed to list Anthropic models');
-        }
-        const data = await resp.json();
-        const models = (data.data || []).map(m => ({
-          id: m.id,
-          displayName: m.display_name || m.id,
-          description: getAnthropicDescription(m.id),
-          created_at: m.created_at || ''
-        }));
-
-        // Sort by created_at descending (ISO strings sort correctly lexicographically)
-        const sortedModels = models.sort((a, b) => b.created_at.localeCompare(a.created_at));
-        cachedChatModelsByProvider.anthropic = sortedModels;
-        return sortedModels;
-      })().catch(err => {
-        chatModelsPromisesByProvider.anthropic = null;
-        throw err;
-      });
-      return chatModelsPromisesByProvider.anthropic;
-    }
-
     // Clear cached image models (call when API key changes)
     function clearImageModelCache(provider) {
       if (provider) {
         cachedImageModelsByProvider[provider] = null;
         imageModelsPromisesByProvider[provider] = null;
       } else {
-        cachedImageModelsByProvider = { gemini: null, openai: null, ollama: null, anthropic: null };
-        imageModelsPromisesByProvider = { gemini: null, openai: null, ollama: null, anthropic: null };
+        cachedImageModelsByProvider = { gemini: null, openai: null, ollama: null };
+        imageModelsPromisesByProvider = { gemini: null, openai: null, ollama: null };
       }
     }
 
@@ -2198,8 +2147,8 @@ import { optimize as optimizeSvg } from 'svgo/browser';
         if (provider === 'openai') openaiChatModelsListKey = '';
         if (provider === 'ollama') ollamaChatModelsListKey = '';
       } else {
-        cachedChatModelsByProvider = { gemini: null, openai: null, ollama: null, anthropic: null };
-        chatModelsPromisesByProvider = { gemini: null, openai: null, ollama: null, anthropic: null };
+        cachedChatModelsByProvider = { gemini: null, openai: null, ollama: null };
+        chatModelsPromisesByProvider = { gemini: null, openai: null, ollama: null };
         openaiChatModelsListKey = '';
         ollamaChatModelsListKey = '';
       }
@@ -2291,40 +2240,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
 
       if (uniqueModels.length === 0) {
         return DEFAULT_OPENAI_MODELS;
-      }
-
-      return uniqueModels;
-    }
-
-    function buildAnthropicModelList(models, preferredValue) {
-      const normalizedModels = (models || []).map(m => {
-        if (typeof m === 'string') {
-          return { id: m, displayName: m, description: getAnthropicDescription(m) };
-        }
-        return m;
-      });
-
-      const uniqueMap = new Map();
-      normalizedModels.forEach(m => {
-        if (m.id && !uniqueMap.has(m.id)) {
-          uniqueMap.set(m.id, m);
-        }
-      });
-
-      const uniqueModels = Array.from(uniqueMap.values());
-
-      if (preferredValue && !uniqueMap.has(preferredValue)) {
-        const preferredModel = {
-          id: preferredValue,
-          displayName: preferredValue,
-          description: getAnthropicDescription(preferredValue)
-        };
-        uniqueModels.unshift(preferredModel);
-        uniqueMap.set(preferredValue, preferredModel);
-      }
-
-      if (uniqueModels.length === 0) {
-        return DEFAULT_ANTHROPIC_MODELS;
       }
 
       return uniqueModels;
@@ -2448,29 +2363,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
       }
     }
 
-    async function refreshAnthropicModelList({ apiKey, preferredModel, silent = false } = {}) {
-      if (!anthropicModelSelect) return;
-      const fallbackValue = preferredModel || anthropicModelSelect.value || anthropicModel;
-      if (!apiKey) {
-        populateAnthropicModelSelect(DEFAULT_ANTHROPIC_MODELS, fallbackValue);
-        return;
-      }
-      anthropicModelSelect.disabled = true;
-      try {
-        const models = await listAnthropicModels(apiKey);
-        populateAnthropicModelSelect(models.length ? models : DEFAULT_ANTHROPIC_MODELS, fallbackValue);
-      } catch (error) {
-        console.warn('Anthropic model fetch failed:', error);
-        populateAnthropicModelSelect(DEFAULT_ANTHROPIC_MODELS, fallbackValue);
-        if (!silent) showToast(t('settings.messages.refreshUsingDefaults', {
-          provider: getLocalizedProviderName('anthropic')
-        }), 'info');
-      } finally {
-        anthropicModelSelect.disabled = false;
-        if (selectedProvider === 'anthropic') populateChatModelDropdown();
-      }
-    }
-
     function populateOpenAIModelSelect(models, preferredValue) {
       if (!openaiModelSelect) return;
 
@@ -2515,28 +2407,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
       populateModelChecklist('ollama', modelList, enabledList);
     }
 
-    function populateAnthropicModelSelect(models, preferredValue) {
-      if (!anthropicModelSelect) return;
-
-      const modelList = buildAnthropicModelList(models, preferredValue);
-      anthropicModelSelect.innerHTML = '';
-
-      modelList.forEach(model => {
-        modelMetadata.anthropic[model.id] = { ...modelMetadata.anthropic[model.id], ...model };
-        const option = document.createElement('option');
-        option.value = model.id;
-        option.textContent = model.displayName || model.id;
-        anthropicModelSelect.appendChild(option);
-      });
-
-      const modelIds = modelList.map(m => m.id);
-      anthropicModelSelect.value = preferredValue && modelIds.includes(preferredValue) ? preferredValue : (modelIds[0] || '');
-      anthropicModel = anthropicModelSelect.value;
-
-      const enabledList = enabledModels.anthropic.length > 0 ? enabledModels.anthropic : [];
-      populateModelChecklist('anthropic', modelList, enabledList);
-    }
-
     // Normalize and deduplicate model IDs for a provider
     function deduplicateModelIds(modelIds, provider) {
       if (!modelIds || !Array.isArray(modelIds)) return [];
@@ -2571,10 +2441,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
         ],
         ollama: [
           DEFAULT_OLLAMA_CHAT_MODEL
-        ],
-        anthropic: [
-          'claude-sonnet-4-20250514',
-          'claude-3-5-sonnet-20241022'
         ]
       };
       return commonModels[provider] || [];
@@ -2828,7 +2694,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
       if (geminiApiKey) providers.push('gemini');
       if (openaiApiKey) providers.push('openai');
       if (ollamaApiKey || ollamaShowLocalModelsInAssistantMenu !== false) providers.push('ollama');
-      if (anthropicApiKey) providers.push('anthropic');
       return providers;
     }
 
@@ -2838,7 +2703,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
         case 'gemini': return 'Google Gemini';
         case 'openai': return 'OpenAI';
         case 'ollama': return 'Ollama';
-        case 'anthropic': return 'Anthropic';
         default: return provider;
       }
     }
@@ -2852,8 +2716,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
           return '<svg class="provider-icon" viewBox="0 0 24 24" fill="currentColor"><path d="M9.195 2.282a5.276 5.276 0 0 1 4.003.525 5.3 5.3 0 0 1 .752.531 5.277 5.277 0 0 1 6.611 5.104c0 .309-.03.616-.085.919a5.274 5.274 0 0 1 .434 6.92c-.894 1.164-1.654 1.475-2.386 1.741a5.27 5.27 0 0 1-3.72 3.7 5.276 5.276 0 0 1-4.002-.526 5.296 5.296 0 0 1-.756-.533A5.275 5.275 0 0 1 3.44 15.56c0-.31.029-.617.082-.92a5.284 5.284 0 0 1-1.475-3.017 5.274 5.274 0 0 1 3.427-5.645 5.275 5.275 0 0 1 3.72-3.696Zm6.36 14.9a.752.752 0 0 1-.375.65v-.001l-3.601 2.079a3.773 3.773 0 0 0 5.561-2.555v-4.709l-1.585-.914v5.45Zm-6.22.516a.752.752 0 0 1-.75 0l-3.646-2.106a3.776 3.776 0 0 0 3.775 3.743c.411 0 .82-.07 1.21-.202l4.131-2.386v-1.775l-4.72 2.726ZM13.94 8.56l-.44.253 5.141 2.969v4.538a3.777 3.777 0 0 0 1.352-5.14 3.746 3.746 0 0 0-.787-.955l-4.077-2.352-1.189.687Zm-8.58-.878a3.774 3.774 0 0 0-1.826 3.745 3.8 3.8 0 0 0 1.258 2.347L8.96 16.18l1.538-.887-4.765-2.752a.752.752 0 0 1-.374-.65V7.682Zm4.585 3.185v2.372L12 14.426l2.055-1.187v-2.372L12 9.679l-2.055 1.188Zm2.473-6.777A3.775 3.775 0 0 0 6.86 6.644v4.813l1.585.915V6.819a.753.753 0 0 1 .375-.65l3.598-2.079Zm2.868.577a3.8 3.8 0 0 0-1.222.204L9.945 7.25v1.882l5.186-2.992 3.93 2.267a3.775 3.775 0 0 0-3.775-3.741Z" clip-rule="evenodd"/></svg>';
         case 'ollama':
           return '<svg class="provider-icon" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8V7h2c.55 0 1-.45 1-1V5h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z"/></svg>';
-        case 'anthropic':
-          return '<svg class="provider-icon" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2L2 7v10l10 5 10-5V7L12 2zm0 2.5L19 8l-7 3.5L5 8l7-3.5zM4 9.5l7 3.5v7l-7-3.5v-7zm16 0v7l-7 3.5v-7l7-3.5z"/></svg>';
         default:
           return '';
       }
@@ -2878,8 +2740,8 @@ import { optimize as optimizeSvg } from 'svgo/browser';
         availableProviders.unshift(selectedProvider);
       }
 
-      // Sort providers in a consistent order: Gemini, OpenAI, Anthropic
-      const providerOrder = { 'gemini': 0, 'openai': 1, 'ollama': 2, 'anthropic': 3 };
+      // Sort providers in a consistent order: Gemini, OpenAI, Ollama
+      const providerOrder = { 'gemini': 0, 'openai': 1, 'ollama': 2 };
       availableProviders.sort((a, b) => {
         return (providerOrder[a] ?? 99) - (providerOrder[b] ?? 99);
       });
@@ -3066,11 +2928,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
           if (ollamaModelSelect) ollamaModelSelect.value = modelId;
           if (lastSavedSettings) lastSavedSettings.ollamaModel = modelId;
           break;
-        case 'anthropic':
-          anthropicModel = modelId;
-          if (anthropicModelSelect) anthropicModelSelect.value = modelId;
-          if (lastSavedSettings) lastSavedSettings.anthropicModel = modelId;
-          break;
       }
 
       // Save model selection to client storage immediately
@@ -3147,16 +3004,13 @@ import { optimize as optimizeSvg } from 'svgo/browser';
         ollamaApiKey: ollamaApiKeyInput.value || '',
         ollamaModel: ollamaModelSelect.value || DEFAULT_OLLAMA_CHAT_MODEL,
         ollamaShowLocalModelsInAssistantMenu: ollamaShowLocalModelsToggle?.checked !== false,
-        anthropicApiKey: anthropicApiKeyInput.value || '',
-        anthropicModel: anthropicModelSelect.value || 'claude-sonnet-4-20250514',
         cssFormat: cssFormatSelect.value || 'classes',
         quiverApiKey: quiverApiKeyInput.value || '',
         selectionSizeLimit: selectionSizeLimitSelect.value || '200',
         enabledModels: {
           gemini: deduplicateModelIds(getEnabledModels('gemini'), 'gemini'),
           openai: deduplicateModelIds(getEnabledModels('openai'), 'openai'),
-          ollama: deduplicateModelIds(getEnabledModels('ollama'), 'ollama'),
-          anthropic: deduplicateModelIds(getEnabledModels('anthropic'), 'anthropic')
+          ollama: deduplicateModelIds(getEnabledModels('ollama'), 'ollama')
         }
       };
     }
@@ -3175,8 +3029,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
         a.ollamaApiKey === b.ollamaApiKey &&
         a.ollamaModel === b.ollamaModel &&
         a.ollamaShowLocalModelsInAssistantMenu === b.ollamaShowLocalModelsInAssistantMenu &&
-        a.anthropicApiKey === b.anthropicApiKey &&
-        a.anthropicModel === b.anthropicModel &&
         a.cssFormat === b.cssFormat &&
         a.quiverApiKey === b.quiverApiKey &&
         String(a.selectionSizeLimit) === String(b.selectionSizeLimit);
@@ -3214,8 +3066,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
       ollamaShowLocalModelsInAssistantMenu = lastSavedSettings.ollamaShowLocalModelsInAssistantMenu !== false;
       populateOllamaModelSelect(DEFAULT_OLLAMA_MODELS, lastSavedSettings.ollamaModel || DEFAULT_OLLAMA_CHAT_MODEL);
       migrateOllamaModelIfGemmaHiddenFromMenu();
-      anthropicApiKeyInput.value = lastSavedSettings.anthropicApiKey || '';
-      populateAnthropicModelSelect(DEFAULT_ANTHROPIC_MODELS, lastSavedSettings.anthropicModel || 'claude-sonnet-4-20250514');
       cssFormatSelect.value = lastSavedSettings.cssFormat || 'classes';
       quiverApiKeyInput.value = lastSavedSettings.quiverApiKey || '';
       selectionSizeLimitSelect.value = (lastSavedSettings.selectionSizeLimit ?? 200).toString();
@@ -3228,13 +3078,11 @@ import { optimize as optimizeSvg } from 'svgo/browser';
       // Populate checklists
       const geminiModels = getAvailableModels('gemini');
       const openaiModels = getAvailableModels('openai');
-      const anthropicModels = getAvailableModels('anthropic');
       const savedEnabledModels = lastSavedSettings?.enabledModels || enabledModels;
       populateModelChecklist('gemini', geminiModels.length > 0 ? geminiModels : DEFAULT_GEMINI_MODELS, savedEnabledModels.gemini);
       populateModelChecklist('openai', openaiModels, savedEnabledModels.openai);
       const ollamaModels = getAvailableModels('ollama');
       populateModelChecklist('ollama', ollamaModels, savedEnabledModels.ollama);
-      populateModelChecklist('anthropic', anthropicModels, savedEnabledModels.anthropic);
 
       refreshGeminiModelList({
         apiKey: geminiApiKeyInput.value,
@@ -3253,11 +3101,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
         silent: true
       }).then(refreshSettingsBaselineFromForm).catch(() => { });
 
-      refreshAnthropicModelList({
-        apiKey: anthropicApiKeyInput.value,
-        preferredModel: anthropicModelSelect.value,
-        silent: true
-      }).then(refreshSettingsBaselineFromForm).catch(() => { });
     }
 
     function handleSettingsChanged() {
@@ -3275,7 +3118,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
         case 'gemini': return geminiModel;
         case 'openai': return openaiModel;
         case 'ollama': return ollamaModel;
-        case 'anthropic': return anthropicModel;
         default: return '';
       }
     }
@@ -3589,7 +3431,7 @@ import { optimize as optimizeSvg } from 'svgo/browser';
         extractPromptBtn.addEventListener('click', async () => {
           // Find the Extract prompt from image task
           let extractTask = null;
-          for (const [category, tasks] of Object.entries(agentTasks)) {
+          for (const [, tasks] of Object.entries(agentTasks)) {
             extractTask = tasks.find(task => task.name === 'Extract prompt from image');
             if (extractTask) break;
           }
@@ -3608,7 +3450,7 @@ import { optimize as optimizeSvg } from 'svgo/browser';
         generateImageBtn.addEventListener('click', async () => {
           // Find the Generate image task
           let generateTask = null;
-          for (const [category, tasks] of Object.entries(agentTasks)) {
+          for (const [, tasks] of Object.entries(agentTasks)) {
             generateTask = tasks.find(task => task.name === 'Generate image');
             if (generateTask) break;
           }
@@ -3703,6 +3545,7 @@ import { optimize as optimizeSvg } from 'svgo/browser';
 
       if (isVerticalTextPromptOpen()) {
         refreshVerticalTextModeIndicator();
+        scheduleVerticalTextPreviewRefresh();
       }
 
       // Trigger a background update of selection data size for the token counter
@@ -3724,7 +3567,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
 
       // Check if any node has image fill
       const hasImageFill = items.some(item => item.hasImageFill === true);
-      const hasAnyDefault = items.some(item => hasDefaultName(item.name, item.type));
 
       // Update all Figma buttons in image upload fields
       const containers = document.querySelectorAll('.prompt-image-upload-container');
@@ -4273,8 +4115,10 @@ import { optimize as optimizeSvg } from 'svgo/browser';
     const drawerAiEnabledToggle = document.getElementById('drawerAiEnabledToggle');
     const headerOpenFullSettingsBtn = document.getElementById('headerOpenFullSettingsBtn');
     const drawerOpenFullSettingsBtn = document.getElementById('drawerOpenFullSettingsBtn');
-    const headerLightModeToggle = document.getElementById('headerLightModeToggle');
-    const drawerLightModeToggle = document.getElementById('drawerLightModeToggle');
+    const themeSelects = [
+      document.getElementById('headerThemeSelect'),
+      document.getElementById('drawerThemeSelect')
+    ].filter(Boolean);
     const headerUiScaleInput = document.getElementById('headerUiScaleInput');
     const drawerUiScaleInput = document.getElementById('drawerUiScaleInput');
     const headerUiScaleValue = document.getElementById('headerUiScaleValue');
@@ -4292,9 +4136,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
     const ollamaApiKeyInput = document.getElementById('ollamaApiKeyInput');
     const ollamaShowLocalModelsToggle = document.getElementById('ollamaShowLocalModelsToggle');
     const ollamaModelSelect = document.getElementById('ollamaModelSelect');
-    const anthropicSettings = document.getElementById('anthropicSettings');
-    const anthropicApiKeyInput = document.getElementById('anthropicApiKeyInput');
-    const anthropicModelSelect = document.getElementById('anthropicModelSelect');
     const cssFormatSelect = document.getElementById('cssFormatSelect');
     const figmaPersonalTokenInput = document.getElementById('figmaPersonalTokenInput');
     const quiverApiKeyInput = document.getElementById('quiverApiKeyInput');
@@ -4328,8 +4169,8 @@ import { optimize as optimizeSvg } from 'svgo/browser';
       const aiOn = !(noAiModeToggle?.checked === true);
       if (headerAiEnabledToggle) headerAiEnabledToggle.checked = aiOn;
       if (drawerAiEnabledToggle) drawerAiEnabledToggle.checked = aiOn;
-      if (headerLightModeToggle) headerLightModeToggle.checked = lightMode;
-      if (drawerLightModeToggle) drawerLightModeToggle.checked = lightMode;
+      const themeValue = themePreference === null ? 'system' : (themePreference ? 'light' : 'dark');
+      themeSelects.forEach((select) => { select.value = themeValue; });
       if (headerUiScaleInput) headerUiScaleInput.value = String(currentUiScale);
       if (drawerUiScaleInput) drawerUiScaleInput.value = String(currentUiScale);
       if (headerUiScaleValue) headerUiScaleValue.textContent = `${currentUiScale}%`;
@@ -4341,8 +4182,15 @@ import { optimize as optimizeSvg } from 'svgo/browser';
       });
     }
 
-    function applyTheme(isLight) {
-      lightMode = !!isLight;
+    // Figma puts figma-light / figma-dark on <html> because showUI passes themeColors.
+    function isFigmaThemeLight() {
+      return document.documentElement.classList.contains('figma-light');
+    }
+
+    // preference: true = light, false = dark, null = follow Figma
+    function applyTheme(preference) {
+      themePreference = typeof preference === 'boolean' ? preference : null;
+      lightMode = themePreference === null ? isFigmaThemeLight() : themePreference;
       document.body.classList.toggle('light-mode', lightMode);
       syncQuickSettingsMenusFromForm();
     }
@@ -4606,27 +4454,7 @@ import { optimize as optimizeSvg } from 'svgo/browser';
       }
     }
 
-    function hideStylesPanel() {
-      if (currentPromptAction?.directAction === 'browseStyles') {
-        closePromptDrawer();
-      }
-    }
 
-    function renderStyleList(container, items, renderItem, emptyText) {
-      if (!container) return;
-      container.innerHTML = '';
-      if (!items || items.length === 0) {
-        const empty = document.createElement('div');
-        empty.className = 'styles-empty';
-        empty.textContent = emptyText;
-        container.appendChild(empty);
-        return;
-      }
-      items.forEach(item => {
-        const el = renderItem(item);
-        if (el) container.appendChild(el);
-      });
-    }
 
     function createStyleItem({ swatchColor, previewText, name, meta, icon, customElement, id, type, value, category }) {
       const item = document.createElement('div');
@@ -4746,7 +4574,7 @@ import { optimize as optimizeSvg } from 'svgo/browser';
         case 'effect':
           command = { action: 'setEffectStyle', styleId: id };
           break;
-        case 'variable':
+        case 'variable': {
           let field = forcedField;
           if (!field) {
             if (type === 'string') {
@@ -4759,6 +4587,7 @@ import { optimize as optimizeSvg } from 'svgo/browser';
           }
           command = { action: 'bindVariable', variableId: id, field: field };
           break;
+        }
       }
 
       if (command) {
@@ -4815,12 +4644,13 @@ import { optimize as optimizeSvg } from 'svgo/browser';
               icon = '🎨';
             }
             break;
-          case 'float':
+          case 'float': {
             const floatText = typeof variable.displayValue === 'string' ? variable.displayValue : String(variable.displayValue);
             previewText = floatText;
             displayMeta = `= ${floatText}${collection}`;
             break;
-          case 'string':
+          }
+          case 'string': {
             const fullValue = typeof variable.displayValue === 'string' ? variable.displayValue : String(variable.displayValue);
             const shortValue = fullValue.length > 20 ?
               fullValue.substring(0, 17) + '...' :
@@ -4828,7 +4658,8 @@ import { optimize as optimizeSvg } from 'svgo/browser';
             previewText = `"${shortValue}"`;
             displayMeta = `= "${fullValue}"${collection}`;
             break;
-          case 'boolean':
+          }
+          case 'boolean': {
             // Create custom toggle element
             const toggleDiv = document.createElement('div');
             toggleDiv.className = 'variable-toggle';
@@ -4844,6 +4675,7 @@ import { optimize as optimizeSvg } from 'svgo/browser';
             customElement = toggleDiv;
             displayMeta = `= ${variable.displayValue}${collection}`;
             break;
+          }
           default:
             icon = '🔧';
             displayMeta = `${type}${collection}`;
@@ -5295,7 +5127,7 @@ import { optimize as optimizeSvg } from 'svgo/browser';
                     <path d="M9 5l7 7-7 7"/>
                   </svg>
                 </div>
-                <div class="group-name">${childName}</div>
+                <div class="group-name">${escapeHtml(childName)}</div>
                 <div class="group-count">${childGroup.items.length + Object.keys(childGroup.children).reduce((sum, key) => sum + childGroup.children[key].items.length, 0)}</div>
               `;
 
@@ -5385,7 +5217,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
       geminiApiKeyInput, geminiModelSelect,
       openaiApiKeyInput, openaiModelSelect,
       ollamaBaseUrlInput, ollamaApiKeyInput, ollamaModelSelect,
-      anthropicApiKeyInput, anthropicModelSelect,
       cssFormatSelect, quiverApiKeyInput, selectionSizeLimitSelect
     ];
 
@@ -5501,23 +5332,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
               silent: false
             });
             showToast(t('settings.messages.modelListRefreshed'), 'success');
-          } else if (provider === 'anthropic') {
-            const apiKey = anthropicApiKeyInput?.value || anthropicApiKey;
-            if (!apiKey) {
-              showToast(t('settings.messages.enterProviderApiKey', {
-                provider: getLocalizedProviderName('anthropic')
-              }), 'info');
-              btn.classList.remove('refreshing');
-              return;
-            }
-            clearImageModelCache('anthropic');
-            clearChatModelCache('anthropic');
-            await refreshAnthropicModelList({
-              apiKey: apiKey,
-              preferredModel: anthropicModelSelect?.value || anthropicModel,
-              silent: false
-            });
-            showToast(t('settings.messages.modelListRefreshed'), 'success');
           }
         } catch (error) {
           console.error(`Failed to refresh ${provider} models:`, error);
@@ -5575,18 +5389,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
       ollamaApiKeyInput.addEventListener('change', triggerOllamaRefresh);
       ollamaApiKeyInput.addEventListener('blur', triggerOllamaRefresh);
     }
-    if (anthropicApiKeyInput) {
-      const triggerAnthropicRefresh = () => {
-        clearImageModelCache('anthropic');
-        clearChatModelCache('anthropic');
-        refreshAnthropicModelList({
-          apiKey: anthropicApiKeyInput.value,
-          preferredModel: anthropicModelSelect.value
-        });
-      };
-      anthropicApiKeyInput.addEventListener('change', triggerAnthropicRefresh);
-      anthropicApiKeyInput.addEventListener('blur', triggerAnthropicRefresh);
-    }
     const modeAskBtn = document.getElementById('modeAskBtn');
     const modeAgentBtn = document.getElementById('modeAgentBtn');
     const modeAuditBtn = document.getElementById('modeAuditBtn');
@@ -5596,7 +5398,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
     const commandsDrawer = document.getElementById('commandsDrawer');
     const commandsDrawerOverlay = document.getElementById('commandsDrawerOverlay');
     const commandsDrawerClose = document.getElementById('commandsDrawerClose');
-    const commandsDrawerContent = document.getElementById('commandsDrawerContent');
     const commandsSearch = document.getElementById('commandsSearch');
     const chatInputContainer = document.getElementById('chatInputContainer');
     const slashActionsMenu = document.getElementById('slashActionsMenu');
@@ -5699,7 +5500,7 @@ import { optimize as optimizeSvg } from 'svgo/browser';
       const isNoAi = noAiModeToggle?.checked === true;
       providerSelect.disabled = isNoAi;
 
-      [geminiSettings, openaiSettings, ollamaSettings, anthropicSettings].forEach(panel => {
+      [geminiSettings, openaiSettings, ollamaSettings].forEach(panel => {
         if (!panel) return;
 
         panel.querySelectorAll('.provider-api-setting').forEach(section => {
@@ -5731,7 +5532,6 @@ import { optimize as optimizeSvg } from 'svgo/browser';
       geminiSettings.classList.toggle('hidden', activeProvider !== 'gemini');
       openaiSettings.classList.toggle('hidden', activeProvider !== 'openai');
       if (ollamaSettings) ollamaSettings.classList.toggle('hidden', activeProvider !== 'ollama');
-      anthropicSettings.classList.toggle('hidden', activeProvider !== 'anthropic');
 
       syncNoAiSettingsUi();
 
@@ -5775,6 +5575,9 @@ import { optimize as optimizeSvg } from 'svgo/browser';
       modeAskBtn.classList.toggle('active', mode === 'ask');
       modeAgentBtn.classList.toggle('active', mode === 'agent');
       modeAuditBtn.classList.toggle('active', mode === 'audit');
+      [modeAskBtn, modeAgentBtn, modeAuditBtn].forEach((btn) => {
+        btn.setAttribute('aria-pressed', String(btn.classList.contains('active')));
+      });
 
       // Toggle mode classes on body for styling
       document.body.classList.toggle('agent-mode', mode === 'agent');
@@ -6271,7 +6074,7 @@ import { optimize as optimizeSvg } from 'svgo/browser';
       return `
         <button type="button" class="color-pick-option${isSelected ? ' selected' : ''}" data-index="${index}" aria-pressed="${isSelected ? 'true' : 'false'}">
           <span class="color-swatch">
-            <span class="color-swatch-fill" style="background:${escapeHtmlAttr(option.previewCss || option.hex || '#FFFFFF')};"></span>
+            <span class="color-swatch-fill" style="background:${escapeHtml(option.previewCss || option.hex || '#FFFFFF')};"></span>
           </span>
           <div class="color-pick-meta">
             <span class="color-pick-name-row">
@@ -6371,13 +6174,13 @@ import { optimize as optimizeSvg } from 'svgo/browser';
               class="color-pick-search-input"
               data-color-search-input="true"
               placeholder="Search colors"
-              value="${escapeHtmlAttr(colorPickMenuSearchQuery)}"
+              value="${escapeHtml(colorPickMenuSearchQuery)}"
             >
           </div>
         ` : ''}
         <div class="color-pick-options">
           ${filteredOptions.length > 0 ? groupedSections.map((section) => `
-            <div class="color-pick-section" data-section-key="${escapeHtmlAttr(section.key)}">
+            <div class="color-pick-section" data-section-key="${escapeHtml(section.key)}">
               ${section.title ? `<div class="color-pick-section-title">${escapeHtml(section.title)}</div>` : ''}
               ${section.subgroups.map((subgroup) => renderColorPickSubgroup(subgroup, filteredOptions)).join('')}
             </div>
@@ -7478,19 +7281,19 @@ import { optimize as optimizeSvg } from 'svgo/browser';
 
       try {
         if (!currentText) {
-          const systemPrompt = `You are an expert Senior UI/UX Designer. Generate detailed audit instructions in Japanese following this structure:
+          const systemPrompt = `You are an expert Senior UI/UX Designer. Generate detailed audit instructions in ${({ ja: 'Japanese', 'zh-CN': 'Simplified Chinese' })[currentSettingsLocale] || 'English'} following this structure:
 
-役割と目標 (Role and Goals):
+Role and Goals:
 - Define the target environment
 - Specify the reviewer role
 - List key focus areas
 
-レビュープロセス (Review Process):
-1. 🧩 UI統一性・整合性チェック
-2. 🔍 デザインシステム適合チェック
-3. 📐 レイアウト & UX
-4. 💡 状態変化・網羅性チェック
-5. 🚀 改善提案
+Review Process:
+1. 🧩 UI consistency
+2. 🔍 Design system compliance
+3. 📐 Layout & UX
+4. 💡 States and coverage
+5. 🚀 Suggested improvements
 
 Include specific checkpoints and [OK/NG] evaluation format. Keep professional tone with appropriate design terminology.`;
 
@@ -7725,54 +7528,6 @@ Include specific checkpoints and [OK/NG] evaluation format. Keep professional to
           return {
             text: data.choices?.[0]?.message?.content || '',
             finishReason: data.choices?.[0]?.finish_reason || ''
-          };
-        }
-
-        case 'anthropic': {
-          // Build user content parts for Anthropic format
-          let userMsgContent;
-          if (imageDataUrls.length > 0) {
-            const contentParts = [];
-            for (const imgUrl of imageDataUrls) {
-              const base64Data = typeof imgUrl === 'string' && imgUrl.startsWith('data:')
-                ? imgUrl.split(',')[1] : imgUrl;
-              const mimeMatch = typeof imgUrl === 'string' && imgUrl.match(/^data:(image\/[^;]+);/);
-              const mediaType = mimeMatch ? mimeMatch[1] : 'image/png';
-              if (base64Data) {
-                contentParts.push({ type: 'image', source: { type: 'base64', media_type: mediaType, data: base64Data } });
-              }
-            }
-            contentParts.push({ type: 'text', text: userContent });
-            userMsgContent = contentParts;
-          } else {
-            userMsgContent = userContent;
-          }
-
-          const anthropicBody = {
-            model: anthropicModel || 'claude-3-5-sonnet-20240620',
-            max_tokens: maxTokens,
-            messages: [{ role: 'user', content: userMsgContent }]
-          };
-          if (systemPrompt) anthropicBody.system = systemPrompt;
-
-          const response = await fetch('https://api.anthropic.com/v1/messages', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-api-key': apiKey,
-              'anthropic-version': '2023-06-01',
-              'anthropic-dangerous-direct-browser-access': 'true'
-            },
-            body: JSON.stringify(anthropicBody)
-          });
-          if (!response.ok) {
-            const errData = await response.json().catch(() => ({}));
-            throw new Error(errData?.error?.message || `Anthropic API error: ${response.status}`);
-          }
-          const data = await response.json();
-          return {
-            text: data.content?.[0]?.text || '',
-            finishReason: data.stop_reason || ''
           };
         }
 
@@ -8982,7 +8737,7 @@ Rules:
       if (!replyTemplates || replyTemplates.length === 0) {
         return `
           <button class="dropdown-item" style="color: var(--text-muted); cursor: default;">${escapeHtml(tu('aux.reply.emptyDropdown'))}</button>
-          <button class="dropdown-item" onclick="openReplyTemplateManager()" style="color:var(--accent)">${escapeHtml(tu('aux.reply.manage'))}</button>
+          <button class="dropdown-item" onclick="openReplyTemplateManager()" style="color:var(--link)">${escapeHtml(tu('aux.reply.manage'))}</button>
         `;
       }
 
@@ -8990,13 +8745,12 @@ Rules:
         const text = typeof template === 'string' ? template : (template.value || '');
         const label = typeof template === 'string' ? template : (template.label || text);
         if (!text) return '';
-        const escapedTextForJs = text.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n');
         const escapedTitle = escapeHtml(text);
         const escapedLabel = escapeHtml(label);
-        return `<button class="dropdown-item" title="${escapedTitle}" onclick="useReplyTemplateDirect('${escapedTextForJs}', '${commentId}')">${escapedLabel}</button>`;
+        return `<button class="dropdown-item" title="${escapedTitle}" onclick="useReplyTemplateDirect(${jsStringAttr(text)}, '${commentId}')">${escapedLabel}</button>`;
       }).join('');
 
-      html += `<button class="dropdown-item" onclick="openReplyTemplateManager()" style="color:var(--accent)">${escapeHtml(tu('aux.reply.manage'))}</button>`;
+      html += `<button class="dropdown-item" onclick="openReplyTemplateManager()" style="color:var(--link)">${escapeHtml(tu('aux.reply.manage'))}</button>`;
       return html;
     }
 
@@ -9004,7 +8758,7 @@ Rules:
       if (!replyTemplates || replyTemplates.length === 0) {
         return `
           <button class="dropdown-item" style="color: var(--text-muted); cursor: default;">${escapeHtml(tu('aux.reply.emptyDropdown'))}</button>
-          <button class="dropdown-item" onclick="openReplyTemplateManager()" style="color:var(--accent)">${escapeHtml(tu('aux.reply.manage'))}</button>
+          <button class="dropdown-item" onclick="openReplyTemplateManager()" style="color:var(--link)">${escapeHtml(tu('aux.reply.manage'))}</button>
         `;
       }
 
@@ -9012,13 +8766,12 @@ Rules:
         const text = typeof template === 'string' ? template : (template.value || '');
         const label = typeof template === 'string' ? template : (template.label || text);
         if (!text) return '';
-        const escapedTextForJs = text.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n');
         const escapedTitle = escapeHtml(text);
         const escapedLabel = escapeHtml(label);
-        return `<button class="dropdown-item" title="${escapedTitle}" onclick="useBatchReplyTemplate('${escapedTextForJs}', '${targetTextareaId}')">${escapedLabel}</button>`;
+        return `<button class="dropdown-item" title="${escapedTitle}" onclick="useBatchReplyTemplate(${jsStringAttr(text)}, '${targetTextareaId}')">${escapedLabel}</button>`;
       }).join('');
 
-      html += `<button class="dropdown-item" onclick="openReplyTemplateManager()" style="color:var(--accent)">${escapeHtml(tu('aux.reply.manage'))}</button>`;
+      html += `<button class="dropdown-item" onclick="openReplyTemplateManager()" style="color:var(--link)">${escapeHtml(tu('aux.reply.manage'))}</button>`;
       return html;
     }
 
@@ -9026,7 +8779,7 @@ Rules:
       if (!replyTemplates || replyTemplates.length === 0) {
         return `
           <button class="dropdown-item" style="color: var(--text-muted); cursor: default;">${escapeHtml(tu('aux.reply.emptyDropdown'))}</button>
-          <button class="dropdown-item" onclick="openReplyTemplateManager()" style="color:var(--accent)">${escapeHtml(tu('aux.reply.manage'))}</button>
+          <button class="dropdown-item" onclick="openReplyTemplateManager()" style="color:var(--link)">${escapeHtml(tu('aux.reply.manage'))}</button>
         `;
       }
 
@@ -9034,13 +8787,12 @@ Rules:
         const text = typeof template === 'string' ? template : (template.value || '');
         const label = typeof template === 'string' ? template : (template.label || text);
         if (!text) return '';
-        const escapedTextForJs = text.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n');
         const escapedTitle = escapeHtml(text);
         const escapedLabel = escapeHtml(label);
-        return `<button class="dropdown-item" title="${escapedTitle}" onclick="useReplyItemTemplate('${escapedTextForJs}', '${mode}', '${commentId}', '${replyId}')">${escapedLabel}</button>`;
+        return `<button class="dropdown-item" title="${escapedTitle}" onclick="useReplyItemTemplate(${jsStringAttr(text)}, '${mode}', '${commentId}', '${replyId}')">${escapedLabel}</button>`;
       }).join('');
 
-      html += `<button class="dropdown-item" onclick="openReplyTemplateManager()" style="color:var(--accent)">${escapeHtml(tu('aux.reply.manage'))}</button>`;
+      html += `<button class="dropdown-item" onclick="openReplyTemplateManager()" style="color:var(--link)">${escapeHtml(tu('aux.reply.manage'))}</button>`;
       return html;
     }
 
@@ -9099,7 +8851,7 @@ Rules:
         const text = typeof t === 'string' ? t : (t.value || '');
         return `
           <div class="template-manager-item">
-            <textarea placeholder="${escapeHtml(tu('aux.reply.itemPlaceholder'))}" onchange="updateTemplate(${i}, this.value)">${text}</textarea>
+            <textarea placeholder="${escapeHtml(tu('aux.reply.itemPlaceholder'))}" onchange="updateTemplate(${i}, this.value)">${escapeHtml(text)}</textarea>
             <div class="template-manager-item-actions">
               <button class="comment-action-btn icon-only" onclick="removeTemplate(${i})" title="${escapeHtml(tu('aux.reply.deleteTitle'))}">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
@@ -9518,8 +9270,7 @@ Rules:
         'https://api.iconify.design/collections?pretty=1',
         'https://api.iconify.design/collections',
         'https://icones.js.org/collections.json',
-        'https://raw.githubusercontent.com/iconify/collections-json/master/collections.json',
-        'https://unpkg.com/@iconify/collections/collections.json'
+        'https://raw.githubusercontent.com/iconify/collections-json/master/collections.json'
       ];
 
       for (const url of endpoints) {
@@ -9874,6 +9625,11 @@ Rules:
     }
 
     let verticalTextHydrationMeta = { sourceCharCount: 0, useVerticalColumns: false };
+    /**
+     * Text size is only sent once the user moves it in this drawer. Until then Run keeps each layer's
+     * own size, so a multi-selection of different sizes is not flattened to the first layer's size.
+     */
+    let verticalTextFontSizeEdited = false;
     let verticalTextLineHeightReloadEnabled = false;
     let verticalTextModeRefreshToken = 0;
 
@@ -9975,7 +9731,14 @@ Rules:
             <span class="vertical-text-mode-indicator__title">Detecting mode...</span>
             <span class="vertical-text-mode-indicator__detail">Reading the current selection.</span>
           </span>
+          <button type="button" class="prompt-ai-btn prompt-field-header-action-btn vertical-text-mode-indicator__action" data-vertical-text-reset hidden>
+            <span></span>
+          </button>
         `;
+        const resetBtn = indicator.querySelector('[data-vertical-text-reset]');
+        resetBtn.querySelector('span').textContent = localizeActionString('Reset to horizontal');
+        resetBtn.title = localizeActionString('Turn the selected vertical text back into horizontal text');
+        resetBtn.addEventListener('click', () => resetSelectedVerticalTextToHorizontal(resetBtn));
         promptDrawerFields.prepend(indicator);
       }
       return indicator;
@@ -9991,6 +9754,51 @@ Rules:
       const detailEl = indicator.querySelector('.vertical-text-mode-indicator__detail');
       if (titleEl) titleEl.textContent = localizeActionString(modeInfo.title);
       if (detailEl) detailEl.textContent = modeInfo.detail;
+      // Only existing vertical text can go back to horizontal.
+      const resetBtn = indicator.querySelector('[data-vertical-text-reset]');
+      if (resetBtn) resetBtn.hidden = modeInfo.mode !== 'adjust';
+    }
+
+    async function resetSelectedVerticalTextToHorizontal(button) {
+      if (!button || button.disabled) return;
+      button.disabled = true;
+      try {
+        const result = await runLocalActionRequest({
+          requestType: 'reset-vertical-text-to-horizontal',
+          resultType: 'reset-vertical-text-to-horizontal-result',
+          payload: {},
+          errorPrefixes: ['Reset to horizontal failed']
+        });
+        const restored = Number(result?.restored) || 0;
+        const failed = Number(result?.failed) || 0;
+        if (restored > 0) {
+          const message = localizeActionString('Reset to horizontal text.');
+          showToast(restored === 1 ? message : `${message} (${restored})`, 'success');
+        } else if (failed === 0) {
+          showToast(localizeActionString('No vertical text in the selection to reset.'), 'warning');
+        }
+        if (failed > 0) {
+          showToast(localizeActionString('Some layers could not be reset to horizontal.'), 'error');
+        }
+      } catch (e) {
+        console.warn('Reset to horizontal failed', e);
+        showToast(e?.message || localizeActionString('Some layers could not be reset to horizontal.'), 'error');
+      } finally {
+        button.disabled = false;
+        // The plugin selects the restored text, which refreshes these too; this covers no selection change.
+        refreshVerticalTextModeIndicator();
+        scheduleVerticalTextPreviewRefresh();
+      }
+    }
+
+    /** Show the selected layer's size in the Text size field until the user sets one. */
+    function syncVerticalTextFontSizeField(fontSize) {
+      if (verticalTextFontSizeEdited || !(fontSize > 0)) return;
+      const el = promptDrawerFields?.querySelector('input[data-field-key="fontSizePx"]');
+      if (!el) return;
+      el.value = String(fontSize);
+      el.dataset.previousSize = String(fontSize);
+      syncPromptSliderFromNumberInput(el);
     }
 
     async function refreshVerticalTextModeIndicator() {
@@ -10015,6 +9823,7 @@ Rules:
           useVerticalColumns: first.useVerticalColumns === true,
           currentLineHeightPx: first.nativeLineHeightPx || first.lineHeightPx || 0
         };
+        syncVerticalTextFontSizeField(first.fontSize);
       }
       updateVerticalTextModeIndicator(metadata);
     }
@@ -10042,6 +9851,7 @@ Rules:
       const verticalColsEl = promptDrawerFields.querySelector('input[data-field-key="verticalColumns"]');
       const lhEl = promptDrawerFields.querySelector('input[data-field-key="lineHeightPx"]');
       const keepCurrentFontStyleEl = promptDrawerFields.querySelector('input[data-field-key="keepCurrentFontStyle"]');
+      const fontSizeEl = promptDrawerFields.querySelector('input[data-field-key="fontSizePx"]');
 
       if (!heightEl || !colEl || !lhEl) return;
       refreshVerticalTextModeIndicator();
@@ -10103,6 +9913,34 @@ Rules:
         }
         updateComputedHeight();
       });
+      // Text size drives line height (and so the linked height) in proportion, unless the layer's
+      // own line height is kept. The ratio is held while dragging so 2-decimal rounding can't drift;
+      // editing line height directly picks a new ratio.
+      let lineHeightPerSize = null;
+      lhEl.addEventListener('input', () => { lineHeightPerSize = null; });
+      if (fontSizeEl) {
+        fontSizeEl.dataset.previousSize = fontSizeEl.value || '';
+        fontSizeEl.addEventListener('input', () => {
+          verticalTextFontSizeEdited = true;
+          const nextSize = parseFloat(fontSizeEl.value) || 0;
+          if (nextSize <= 0) return;
+          if (keepCurrentFontStyleEl?.checked !== true) {
+            if (lineHeightPerSize == null) {
+              const lh = parseFloat(lhEl.value) || 0;
+              const previousSize = parseFloat(fontSizeEl.dataset.previousSize) || 0;
+              lineHeightPerSize = lh > 0 && previousSize > 0 ? lh / previousSize : null;
+            }
+            if (lineHeightPerSize != null) {
+              lhEl.value = formatNumber(nextSize * lineHeightPerSize);
+              syncPromptSliderFromNumberInput(lhEl);
+              updateComputedHeight();
+              lhEl.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+          }
+          fontSizeEl.dataset.previousSize = String(nextSize);
+        });
+      }
+
       useVerticalColumnsEl?.addEventListener('input', updateComputedHeight);
       if (verticalColsEl) {
         verticalColsEl.addEventListener('input', updateComputedHeight);
@@ -10148,7 +9986,10 @@ Rules:
                 currentLineHeightPx: first.nativeLineHeightPx || first.lineHeightPx || 0
               };
             }
-            const px = resolveVerticalTextReloadLineHeightPx(first);
+            const chosenSize = verticalTextFontSizeEdited ? (parseFloat(fontSizeEl?.value) || 0) : 0;
+            const px = chosenSize > 0
+              ? resolveVerticalTextReloadLineHeightPx({ fontSize: chosenSize })
+              : resolveVerticalTextReloadLineHeightPx(first);
             if (px == null || !Number.isFinite(px)) return;
             lhEl.value = formatNumber(px);
             syncPromptSliderFromNumberInput(lhEl);
@@ -10166,8 +10007,292 @@ Rules:
       syncPromptSliderFromNumberInput(lhEl);
     }
 
+    /** The settings Run sends; the preview sends the same, so it shows what Run will build. */
+    function buildVerticalTextRequestPayload(values = {}) {
+      const lhRaw = values.lineHeightPx;
+      const lineHeightPx = typeof lhRaw === 'number' && Number.isFinite(lhRaw) && lhRaw > 0
+        ? lhRaw
+        : (() => {
+            const p = parseFloat(String(lhRaw ?? '').trim());
+            return Number.isFinite(p) && p > 0 ? p : 0;
+          })();
+      return {
+        heightPx: parseFloat(values.heightPx) || 0,
+        columnTextCount: parseInt(values.columnTextCount) || 0,
+        useVerticalColumns: values.useVerticalColumns === true,
+        verticalColumns: parseInt(values.verticalColumns) || 0,
+        lineHeightPx,
+        keepCurrentFontStyle: values.keepCurrentFontStyle === true,
+        keepManualLineBreaks: values.keepManualLineBreaks !== false,
+        unicodeVerticalPunctuation: values.unicodeVerticalPunctuation === true,
+        fontSizePx: verticalTextFontSizeEdited ? (parseFloat(values.fontSizePx) || 0) : 0
+      };
+    }
+
+    // ── Vertical text preview ──
+    // The plugin computes the layout with the same code Run uses (`preview-vertical-text`);
+    // the drawer only draws the columns it gets back, scaled to fit.
+    const VERTICAL_TEXT_PREVIEW_MAX_HEIGHT = 200;
+    const VERTICAL_TEXT_PREVIEW_MAX_SCALE = 2.5;
+    /** Past this many characters the glyphs would be unreadably small; draw column shapes only. */
+    const VERTICAL_TEXT_PREVIEW_MAX_GLYPHS = 6000;
+    const VERTICAL_TEXT_PREVIEW_SANS = '"Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic", "Noto Sans CJK JP", "PingFang SC", "Microsoft YaHei", sans-serif';
+    const VERTICAL_TEXT_PREVIEW_SERIF = '"Hiragino Mincho ProN", "Yu Mincho", "Noto Serif CJK JP", "Songti SC", serif';
+
+    let verticalTextPreviewCleanup = null;
+    let verticalTextPreviewRaf = null;
+    let verticalTextPreviewSeq = 0;
+    let verticalTextPreviewPending = null;
+    let verticalTextPreviewPendingTimer = null;
+    let verticalTextPreviewQueued = false;
+    let lastVerticalTextPreviewData = null;
+    /** "Show in Figma": the plugin also draws the result on the canvas. Off whenever the drawer closes. */
+    let verticalTextCanvasPreviewEnabled = false;
+
+    function getVerticalTextPreviewPanel() {
+      return promptDrawerFields ? promptDrawerFields.querySelector('.prompt-field-vertical-text-preview') : null;
+    }
+
+    function scheduleVerticalTextPreviewRefresh() {
+      if (currentPromptAction?.name !== 'Vertical text' || !verticalTextPreviewCleanup) return;
+      if (verticalTextPreviewRaf != null) return;
+      verticalTextPreviewRaf = requestAnimationFrame(() => {
+        verticalTextPreviewRaf = null;
+        requestVerticalTextPreview();
+      });
+    }
+
+    function requestVerticalTextPreview() {
+      if (!getVerticalTextPreviewPanel()) return;
+      // One request at a time: a slider drag collapses into a single follow-up request.
+      if (verticalTextPreviewPending != null) {
+        verticalTextPreviewQueued = true;
+        return;
+      }
+      const requestId = ++verticalTextPreviewSeq;
+      verticalTextPreviewPending = requestId;
+      verticalTextPreviewPendingTimer = setTimeout(() => {
+        if (!lastVerticalTextPreviewData) renderVerticalTextPreview({ ok: false, reason: 'error' });
+        finishVerticalTextPreviewRequest(requestId);
+      }, 5000);
+      const payload = buildVerticalTextRequestPayload(getPromptFieldValues());
+      parent.postMessage({
+        pluginMessage: { type: 'preview-vertical-text', requestId, canvasPreview: verticalTextCanvasPreviewEnabled, ...payload }
+      }, '*');
+    }
+
+    function finishVerticalTextPreviewRequest(requestId) {
+      if (verticalTextPreviewPending !== requestId) return;
+      verticalTextPreviewPending = null;
+      if (verticalTextPreviewPendingTimer != null) {
+        clearTimeout(verticalTextPreviewPendingTimer);
+        verticalTextPreviewPendingTimer = null;
+      }
+      if (verticalTextPreviewQueued) {
+        verticalTextPreviewQueued = false;
+        scheduleVerticalTextPreviewRefresh();
+      }
+    }
+
+    function getVerticalTextPreviewStatusText(data) {
+      if (!data) return 'Loading preview...';
+      if (data.reason === 'empty') return 'Select a text layer to preview.';
+      if (data.reason === 'no-text') return 'Nothing in the selection can be converted.';
+      if (data.reason === 'too-long') return 'This text is too long to convert.';
+      return 'Preview failed.';
+    }
+
+    function getCssFontWeightFromFontStyle(style) {
+      const s = String(style || '').toLowerCase().replace(/[\s_-]+/g, '');
+      if (/thin|hairline/.test(s)) return 100;
+      if (/(extra|ultra)light/.test(s)) return 200;
+      if (/light/.test(s)) return 300;
+      if (/(semi|demi)bold/.test(s)) return 600;
+      if (/(extra|ultra)bold/.test(s)) return 800;
+      if (/black|heavy/.test(s)) return 900;
+      if (/bold/.test(s)) return 700;
+      if (/medium/.test(s)) return 500;
+      return 400;
+    }
+
+    function renderVerticalTextPreview(data) {
+      const panel = getVerticalTextPreviewPanel();
+      if (!panel) return;
+      const viewport = panel.querySelector('.vertical-text-preview-viewport');
+      const stage = panel.querySelector('.vertical-text-preview-stage');
+      const status = panel.querySelector('.vertical-text-preview-status');
+      const meta = panel.querySelector('.vertical-text-preview-meta');
+      const note = panel.querySelector('.vertical-text-preview-note');
+      if (!viewport || !stage || !status || !meta || !note) return;
+
+      const setNote = (text) => {
+        note.textContent = text || '';
+        note.hidden = !text;
+      };
+
+      if (!data || !data.ok) {
+        stage.replaceChildren();
+        viewport.classList.add('is-empty');
+        status.textContent = localizeActionString(getVerticalTextPreviewStatusText(data));
+        meta.textContent = '';
+        setNote('');
+        return;
+      }
+
+      // Run creates column 1 (rightmost) always and skips any later column that came out empty.
+      const columns = (Array.isArray(data.columns) ? data.columns : [])
+        .map((text, index) => ({ index, chars: Array.from(String(text || '')) }))
+        .filter(col => col.index === 0 || col.chars.length > 0)
+        .reverse();
+      const fontSize = Math.max(0.5, Number(data.fontSize) || 16);
+      const lineHeight = Math.max(0.5, Number(data.lineHeightPx) || fontSize * 1.1);
+      const colWidth = Math.max(1, (Number(data.colPadding) || 0) * 2);
+      const tallest = Math.max(1, ...columns.map(col => col.chars.length));
+      const naturalWidth = columns.length * colWidth;
+      const naturalHeight = tallest * lineHeight;
+
+      const viewportStyle = getComputedStyle(viewport);
+      const availWidth = viewport.clientWidth
+        - (parseFloat(viewportStyle.paddingLeft) || 0)
+        - (parseFloat(viewportStyle.paddingRight) || 0);
+      if (!(availWidth > 0)) return; // Not laid out yet; the ResizeObserver draws it once it is.
+      const scale = Math.min(
+        availWidth / naturalWidth,
+        VERTICAL_TEXT_PREVIEW_MAX_HEIGHT / naturalHeight,
+        VERTICAL_TEXT_PREVIEW_MAX_SCALE
+      );
+
+      const totalGlyphs = columns.reduce((sum, col) => sum + col.chars.length, 0);
+      const drawGlyphs = totalGlyphs <= VERTICAL_TEXT_PREVIEW_MAX_GLYPHS;
+      const family = String(data.fontFamily || '').replace(/["\\]/g, '');
+      const fallback = /mincho|serif|song|ming|明朝/i.test(family) ? VERTICAL_TEXT_PREVIEW_SERIF : VERTICAL_TEXT_PREVIEW_SANS;
+      const align = data.textAlign === 'LEFT' || data.textAlign === 'JUSTIFIED'
+        ? 'left'
+        : (data.textAlign === 'RIGHT' ? 'right' : 'center');
+
+      const frag = document.createDocumentFragment();
+      for (const col of columns) {
+        const colEl = document.createElement('div');
+        colEl.className = `vertical-text-preview-column${col.index % 2 === 1 ? ' is-alt' : ''}`;
+        colEl.style.width = `${colWidth * scale}px`;
+        colEl.style.height = `${Math.max(1, col.chars.length) * lineHeight * scale}px`;
+        if (drawGlyphs && col.chars.length > 0) {
+          const glyphs = document.createElement('div');
+          glyphs.className = `vertical-text-preview-glyphs align-${align}`;
+          glyphs.textContent = col.chars.join('\n');
+          colEl.appendChild(glyphs);
+        }
+        frag.appendChild(colEl);
+      }
+
+      stage.style.fontFamily = family ? `"${family}", ${fallback}` : fallback;
+      stage.style.fontWeight = String(getCssFontWeightFromFontStyle(data.fontStyle));
+      stage.style.fontStyle = /italic|oblique/i.test(String(data.fontStyle || '')) ? 'italic' : 'normal';
+      stage.style.fontSize = `${fontSize * scale}px`;
+      stage.style.lineHeight = `${lineHeight * scale}px`;
+      stage.replaceChildren(frag);
+      viewport.classList.remove('is-empty');
+      status.textContent = '';
+
+      const columnLabel = localizeActionString(columns.length === 1 ? 'column' : 'columns');
+      meta.textContent = `${columns.length} ${columnLabel} · ${Math.round(naturalWidth)} × ${Math.round(naturalHeight)} px`;
+
+      const notes = [];
+      if (data.targetCount > 1) notes.push(localizeActionString('Showing the first convertible layer.'));
+      if (verticalTextCanvasPreviewEnabled && Number(data.canvasPreviewCount) < Number(data.targetCount)) {
+        notes.push(localizeActionString('Some selected layers are not shown in Figma.'));
+      }
+      if (data.approximate) notes.push(localizeActionString('Soft wraps could not be measured, so only manual line breaks are shown.'));
+      if (!drawGlyphs) notes.push(localizeActionString('Long text: showing column shapes only.'));
+      setNote(notes.join(' '));
+    }
+
+    /** Drawer closed (or another action opened): stop previewing and take the canvas preview down. */
+    function teardownVerticalTextPreview() {
+      detachVerticalTextPreview();
+      if (verticalTextCanvasPreviewEnabled) {
+        verticalTextCanvasPreviewEnabled = false;
+        parent.postMessage({ pluginMessage: { type: 'clear-vertical-text-canvas-preview' } }, '*');
+      }
+    }
+
+    /** Drop listeners and in-flight state; a re-render reattaches and keeps the canvas preview. */
+    function detachVerticalTextPreview() {
+      if (typeof verticalTextPreviewCleanup === 'function') verticalTextPreviewCleanup();
+      verticalTextPreviewCleanup = null;
+      if (verticalTextPreviewRaf != null) {
+        cancelAnimationFrame(verticalTextPreviewRaf);
+        verticalTextPreviewRaf = null;
+      }
+      if (verticalTextPreviewPendingTimer != null) {
+        clearTimeout(verticalTextPreviewPendingTimer);
+        verticalTextPreviewPendingTimer = null;
+      }
+      verticalTextPreviewPending = null;
+      verticalTextPreviewQueued = false;
+      lastVerticalTextPreviewData = null;
+    }
+
+    function setupVerticalTextPreview() {
+      detachVerticalTextPreview();
+      const panel = getVerticalTextPreviewPanel();
+      if (!panel) return;
+
+      const canvasToggle = panel.querySelector('input[data-vertical-text-canvas-preview]');
+      if (canvasToggle) {
+        canvasToggle.checked = verticalTextCanvasPreviewEnabled;
+        canvasToggle.addEventListener('change', () => {
+          verticalTextCanvasPreviewEnabled = canvasToggle.checked;
+          // Take it down now instead of after the next preview round trip.
+          if (!canvasToggle.checked) postPluginMessage({ type: 'clear-vertical-text-canvas-preview' });
+          scheduleVerticalTextPreviewRefresh();
+        });
+      }
+
+      const onFieldChange = (ev) => {
+        if (panel.contains(ev.target)) return;
+        scheduleVerticalTextPreviewRefresh();
+      };
+      const onMessage = (event) => {
+        const msg = event.data && event.data.pluginMessage;
+        if (!msg || msg.type !== 'preview-vertical-text-result') return;
+        if (msg.requestId !== verticalTextPreviewPending) return;
+        lastVerticalTextPreviewData = msg;
+        renderVerticalTextPreview(msg);
+        finishVerticalTextPreviewRequest(msg.requestId);
+      };
+
+      promptDrawerFields.addEventListener('input', onFieldChange);
+      promptDrawerFields.addEventListener('change', onFieldChange);
+      window.addEventListener('message', onMessage);
+
+      // Re-fit on drawer resize without asking the plugin again.
+      const viewport = panel.querySelector('.vertical-text-preview-viewport');
+      let resizeObserver = null;
+      if (viewport && typeof ResizeObserver === 'function') {
+        let lastWidth = -1;
+        resizeObserver = new ResizeObserver(() => {
+          const width = viewport.clientWidth;
+          if (width === lastWidth) return;
+          lastWidth = width;
+          if (lastVerticalTextPreviewData) renderVerticalTextPreview(lastVerticalTextPreviewData);
+        });
+        resizeObserver.observe(viewport);
+      }
+
+      verticalTextPreviewCleanup = () => {
+        promptDrawerFields.removeEventListener('input', onFieldChange);
+        promptDrawerFields.removeEventListener('change', onFieldChange);
+        window.removeEventListener('message', onMessage);
+        if (resizeObserver) resizeObserver.disconnect();
+      };
+
+      scheduleVerticalTextPreviewRefresh();
+    }
+
     async function hydrateVerticalTextFields(fields = []) {
       verticalTextLineHeightReloadEnabled = false;
+      verticalTextFontSizeEdited = false;
       try {
         const metadata = await fetchVerticalTextMetadata();
 
@@ -10185,6 +10310,7 @@ Rules:
               if (field.key === 'heightPx' && first.heightPx > 0) return { ...field, default: first.heightPx };
               if (field.key === 'columnTextCount' && first.columnTextCount > 0) return { ...field, default: first.columnTextCount };
               if (field.key === 'verticalColumns' && first.verticalColumns > 0) return { ...field, default: first.verticalColumns };
+              if (field.key === 'fontSizePx' && first.fontSize > 0) return { ...field, default: first.fontSize };
               if (field.key === 'lineHeightPx') {
                 return {
                   ...field,
@@ -10203,6 +10329,7 @@ Rules:
             const lhDefault = resolveVerticalTextReloadLineHeightPx(first);
             return fields.map(field => {
               if (field.key === 'lineHeightPx' && lhDefault != null) return { ...field, default: lhDefault };
+              if (field.key === 'fontSizePx') return { ...field, default: first.fontSize };
               return field;
             });
           }
@@ -10296,7 +10423,6 @@ Rules:
     const MAX_LAST_USED_ACTIONS = 3;
     let quickActionUsage = sanitizeQuickActionUsageMap(loadQuickActionUsageFromLocal());
     let lastUsedQuickActions = loadLastUsedQuickActionsFromLocal();
-    let quickActionUsageLoadedFromPlugin = false;
 
     function createExportMenuSlashAction({
       name,
@@ -10833,18 +10959,45 @@ Rules:
     const commandsSidebar = document.getElementById('commandsSidebar');
     const commandsContent = document.getElementById('commandsContent');
 
-    function filterCommandsForAiOffMode(tasks) {
-      if (!isAiOffModeEnabled() || !tasks || tasks.length === 0) return tasks;
-      return tasks.filter(t => isTaskAvailableInAiOff(t, t.name));
+    // "No AI key needed" filter in the Quick Actions drawer
+    let keylessActionsOnly = false;
+
+    function isActionListedInDrawer(task) {
+      return keylessActionsOnly ? canTaskRunWithoutAi(task, task.name) : isTaskAvailableInAiOff(task, task.name);
+    }
+
+    function filterListedCommands(tasks) {
+      return (tasks || []).filter(isActionListedInDrawer);
+    }
+
+    function renderCommandsLegend() {
+      const legend = document.getElementById('commandsLegend');
+      if (!legend) return;
+      const filterChip = isAiOffModeEnabled() ? '' : `
+        <button type="button" class="commands-legend-filter" id="commandsKeylessFilter" aria-pressed="${keylessActionsOnly}">
+          ${escapeHtml(tu('actions.commands.keylessFilter'))}
+        </button>`;
+      legend.innerHTML = `
+        <span class="commands-legend-item">
+          <span class="quick-action-badge quick-action-badge--no-selection quick-action-badge--compact">${quickActionNoSelectionBadgeIcon}</span>
+          ${escapeHtml(tu('actions.commands.noSelectionRequired'))}
+        </span>
+        <span class="commands-legend-item">
+          <span class="quick-action-badge quick-action-badge--immediate quick-action-badge--compact">${quickActionImmediateBadgeIcon}</span>
+          ${escapeHtml(tu('actions.commands.runsImmediately'))}
+        </span>
+        ${filterChip}`;
+      document.getElementById('commandsKeylessFilter')?.addEventListener('click', () => {
+        keylessActionsOnly = !keylessActionsOnly;
+        renderDrawerContent(commandsSearch.value);
+        document.getElementById('commandsKeylessFilter')?.focus();
+      });
     }
 
     function getCommandsSidebarCategories() {
       const keys = Object.keys(agentTasks);
-      if (!isAiOffModeEnabled()) return keys;
-      return keys.filter(cat => {
-        const tasks = agentTasks[cat] || [];
-        return tasks.some(t => isTaskAvailableInAiOff(t, t.name));
-      });
+      if (!isAiOffModeEnabled() && !keylessActionsOnly) return keys;
+      return keys.filter(cat => (agentTasks[cat] || []).some(isActionListedInDrawer));
     }
 
     // Render sidebar with categories
@@ -10860,9 +11013,9 @@ Rules:
         const isActive = category === selectedCategory;
         const icon = categoryIcons[category] || defaultActionIcon;
         html += `
-          <button class="commands-sidebar-item ${isActive ? 'active' : ''}" data-category="${category}">
+          <button class="commands-sidebar-item ${isActive ? 'active' : ''}" data-category="${escapeHtml(category)}" aria-pressed="${isActive}">
             ${icon}
-            <span>${localizeActionString(category)}</span>
+            <span>${escapeHtml(localizeActionString(category))}</span>
           </button>
         `;
       });
@@ -10952,7 +11105,7 @@ Rules:
         headerText = localizeActionString(selectedCategory);
       }
 
-      filteredTasks = filterCommandsForAiOffMode(filteredTasks);
+      filteredTasks = filterListedCommands(filteredTasks);
 
       if (filteredTasks.length === 0) {
         const suffix = filter ? tu('actions.commands.emptySuffix', { filter }) : '';
@@ -10962,9 +11115,9 @@ Rules:
               <circle cx="11" cy="11" r="8"/>
               <path d="M21 21l-4.35-4.35"/>
                 </svg>
-            <span>${tu('actions.commands.empty', { suffix })}</span>
+            <span>${escapeHtml(tu('actions.commands.empty', { suffix }))}</span>
             <div class="commands-empty-actions">
-              <button class="commands-header-btn" id="addCustomQuickActionBtnEmpty">Add Custom Action</button>
+              <button class="commands-header-btn" id="addCustomQuickActionBtnEmpty">${escapeHtml(tu('actions.commands.addCustom'))}</button>
             </div>
           </div>
         `;
@@ -10976,9 +11129,9 @@ Rules:
 
       let html = `
         <div class="commands-content-header">
-          <div class="commands-content-title">${headerText}</div>
+          <div class="commands-content-title">${escapeHtml(headerText)}</div>
           <div class="commands-header-actions">
-            <button class="commands-header-btn" id="addCustomQuickActionBtn">Add Custom Action</button>
+            <button class="commands-header-btn" id="addCustomQuickActionBtn">${escapeHtml(tu('actions.commands.addCustom'))}</button>
           </div>
         </div>
       `;
@@ -11033,12 +11186,12 @@ Rules:
           </div>
         ` : '';
         html += `
-                <div class="command-item" role="button" tabindex="0" data-task-index="${taskIndex}" data-prompt="${(task.prompt || '').replace(/"/g, '&quot;')}" data-no-selection="${task.noSelection || false}" data-action-name="${task.name}" data-action-icon="${iconEncoded}" data-has-fields="${hasFields}" data-ai-disabled="false" title="${itemTitle}">
+                <div class="command-item" role="button" tabindex="0" data-task-index="${taskIndex}" data-prompt="${escapeHtml(task.prompt || '')}" data-no-selection="${task.noSelection || false}" data-action-name="${escapeHtml(task.name)}" data-action-icon="${iconEncoded}" data-has-fields="${hasFields}" data-ai-disabled="false" title="${escapeHtml(itemTitle)}">
             <div class="command-item-main">
               <div class="command-item-icon">${icon}${commandBadges}</div>
               <div class="command-item-text">
-                <div class="command-item-name">${localizedTask.displayName}</div>
-                <div class="command-item-desc">${localizedTask.displayDesc}</div>
+                <div class="command-item-name">${escapeHtml(localizedTask.displayName)}</div>
+                <div class="command-item-desc">${escapeHtml(localizedTask.displayDesc)}</div>
                 ${categoryLabel}
                 ${customTag}
               </div>
@@ -11441,8 +11594,6 @@ CRITICAL RULES:
     let commentsSortBy = 'newest';
     let commentsFilterBy = 'all';
     let selectedCommentIds = new Set();
-    let currentPageId = null;
-    let currentSelectionNodeIds = [];
     let multiSelectEnabled = false;
     let lastFilteredCount = 0;
     let lastTotalCount = 0;
@@ -11511,148 +11662,10 @@ CRITICAL RULES:
       }
     };
 
-    function formatStylesForAI(payload) {
-      const p = payload || lastLocalStylesPayload;
-      if (!p) return 'No styles loaded.';
-      let text = '### Local Styles and Variables\n\n';
 
-      const paintLine = (s) => {
-        const first = Array.isArray(s.paints) ? s.paints[0] : null;
-        if (first?.type === 'SOLID' && first.color) {
-          return rgbToHex(first.color.r, first.color.g, first.color.b);
-        }
-        return first?.type || 'N/A';
-      };
-      const textLine = (s) => {
-        const parts = [s.fontFamily, s.fontStyle, s.fontSize != null ? `${s.fontSize}px` : ''].filter(Boolean);
-        return parts.join(' ') || 'N/A';
-      };
-      const effectLine = (s) => {
-        const e = Array.isArray(s.effects) && s.effects[0];
-        return e?.type || 'N/A';
-      };
 
-      if (p.paintStyles?.length > 0) {
-        text += '#### Paint Styles\n';
-        p.paintStyles.forEach((s) => {
-          text += `- ${s.name}: ${paintLine(s)}\n`;
-        });
-        text += '\n';
-      }
 
-      if (p.textStyles?.length > 0) {
-        text += '#### Text Styles\n';
-        p.textStyles.forEach((s) => {
-          text += `- ${s.name}: ${textLine(s)}\n`;
-        });
-        text += '\n';
-      }
 
-      if (p.effectStyles?.length > 0) {
-        text += '#### Effect Styles\n';
-        p.effectStyles.forEach((s) => {
-          text += `- ${s.name}: ${effectLine(s)}\n`;
-        });
-        text += '\n';
-      }
-
-      if (p.variables?.length > 0) {
-        text += '#### Variables\n';
-        p.variables.forEach((v) => {
-          const t = v.resolvedType || v.type || 'variable';
-          const dv = v.displayValue !== null && v.displayValue !== undefined ? String(v.displayValue) : 'N/A';
-          const coll = v.collectionName ? ` [${v.collectionName}]` : '';
-          text += `- ${v.name} (${t})${coll}: ${dv}\n`;
-        });
-        text += '\n';
-      }
-
-      return text;
-    }
-
-    async function organizeVariablesFromDrawer() {
-      if (!lastLocalStylesPayload) return;
-      closePromptDrawer();
-      setMode('ask');
-      const stylesText = formatStylesForAI(getStylesPayloadForDisplayAndAI());
-      const prompt = `Please analyze these Figma local variables and styles. Provide suggestions on how to better organize them (e.g., grouping, naming conventions, token structure). Identify any redundancies or inconsistent naming patterns.\n\nStyles Data:\n${stylesText}`;
-      chatInput.value = prompt;
-      await sendMessage();
-    }
-
-    async function auditVariablesFromDrawer() {
-      if (!lastLocalStylesPayload) return;
-      closePromptDrawer();
-      setMode('ask');
-      const stylesText = formatStylesForAI(getStylesPayloadForDisplayAndAI());
-      const prompt = `Please perform a consistency audit on these Figma local variables and styles. Look for value duplicates (same color/value with different names), naming inconsistencies, and potential violations of design system best practices.\n\nStyles Data:\n${stylesText}`;
-      chatInput.value = prompt;
-      await sendMessage();
-    }
-
-    async function summarizeStylesToPromptFromDrawer() {
-      if (!lastLocalStylesPayload) return;
-      closePromptDrawer();
-      setMode('ask');
-      const stylesText = formatStylesForAI(getStylesPayloadForDisplayAndAI());
-      const prompt = `Summarize these Figma styles and variables into a concise system overview prompt that I can use to instruct an AI about the design system's tokens and constraints.\n\nStyles Data:\n${stylesText}`;
-      chatInput.value = prompt;
-      await sendMessage();
-    }
-
-    function showStyleAiAssistantPopup() {
-      if (!lastLocalStylesPayload) return;
-
-      const overlay = document.createElement('div');
-      overlay.className = 'prompt-drawer-overlay open';
-      overlay.style.zIndex = '10001';
-
-      const popup = document.createElement('div');
-      popup.className = 'ai-assistant-popup ai-assistant-popup--centered';
-      popup.innerHTML = `
-        <div class="ai-assistant-popup-header">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-          <span>AI Assistant (Styles)</span>
-          ${createModelSelectDropdownHTML('styleAssistant')}
-        </div>
-        <textarea class="ai-assistant-popup-input" id="styleAiAssistantPrompt" placeholder="Ask a question or give a specific instruction..." rows="3"></textarea>
-        <div class="ai-assistant-popup-footer">
-          <button class="ai-assistant-popup-cancel" id="styleAiAssistantCancel">Cancel</button>
-          <button class="ai-assistant-popup-submit" id="styleAiAssistantSubmit">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="12" height="12"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
-            Ask AI
-          </button>
-        </div>
-      `;
-
-      overlay.appendChild(popup);
-      document.body.appendChild(overlay);
-
-      // Setup model selection in popup
-      setupModelSelectInPopup(popup, 'styleAssistant', overlay);
-
-      const cancelBtn = popup.querySelector('#styleAiAssistantCancel');
-      cancelBtn.onclick = () => overlay.remove();
-
-      const ta = popup.querySelector('#styleAiAssistantPrompt');
-      ta.focus();
-
-      const submitBtn = popup.querySelector('#styleAiAssistantSubmit');
-      submitBtn.onclick = async () => {
-        const userPrompt = ta.value.trim();
-        if (!userPrompt) return;
-
-        overlay.remove();
-        closePromptDrawer();
-        setMode('ask');
-
-        const stylesText = formatStylesForAI(getStylesPayloadForDisplayAndAI());
-        const fullPrompt = `${userPrompt}\n\nContext (Styles & Variables):\n${stylesText}`;
-
-        chatInput.value = fullPrompt;
-        await sendMessage();
-      };
-    }
 
     // Get all known user handles from comments
     function getKnownUserHandles() {
@@ -11663,16 +11676,6 @@ CRITICAL RULES:
       return handles;
     }
 
-    // Get a map of user handles to user IDs for mention conversion
-    function getUserHandleToIdMap() {
-      const map = new Map();
-      figmaComments.forEach(comment => {
-        if (comment.user && comment.user.id && comment.user.handle) {
-          map.set(comment.user.handle, comment.user.id);
-        }
-      });
-      return map;
-    }
 
     // Note: Figma's REST API does NOT support creating clickable mentions with notifications.
     // Mentions posted via API are plain text only. This function is kept for potential future use
@@ -11691,8 +11694,6 @@ CRITICAL RULES:
       // Sort handles by length (longest first) to match longer names before shorter ones
       const sortedHandles = Array.from(handles).sort((a, b) => b.length - a.length);
 
-      // Try to match known handles first
-      let remainingText = text;
       for (const handle of sortedHandles) {
         const mentionPattern = new RegExp(`@${handle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'g');
         if (mentionPattern.test(text)) {
@@ -12133,7 +12134,6 @@ CRITICAL RULES:
     const {
       summarizeCommentsFromDrawer: movedSummarizeCommentsFromDrawer,
       solveCommentWithAI: movedSolveCommentWithAI,
-      handleListAllComments: movedHandleListAllComments,
       handleSummarizeComments: movedHandleSummarizeComments,
     } = createCommentsActionHandlers({
       getState: getCommentsFeatureState,
@@ -12148,6 +12148,7 @@ CRITICAL RULES:
       addMessage,
       sendToAI,
       cachedNodeNames,
+      tu,
     });
 
     const {
@@ -12182,7 +12183,6 @@ CRITICAL RULES:
 
     const {
       summarizeStickiesFromDrawer: movedSummarizeStickiesFromDrawer,
-      handleListAllStickies: movedHandleListAllStickies,
       handleSummarizeSelectedStickies: movedHandleSummarizeSelectedStickies,
     } = createStickiesActionHandlers({
       closePromptDrawer,
@@ -12209,11 +12209,12 @@ CRITICAL RULES:
       const sortedHandles = Array.from(handles).sort((a, b) => b.length - a.length);
 
       for (const handle of sortedHandles) {
-        const escapedHandle = handle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        // The text was escaped above, so match the escaped form of the handle.
+        const escapedHandle = escapeHtml(handle).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         // Match @Handle but not if it's already part of a link (though at this point it shouldn't be)
         const mentionPattern = new RegExp(`@${escapedHandle}`, 'g');
-        const linkHtml = `<span class="person-link" onclick="event.stopPropagation(); togglePersonChip('${escapeHtml(handle).replace(/'/g, "\\'")}', 'from')">@${handle}</span>`;
-        result = result.replace(mentionPattern, linkHtml);
+        const linkHtml = `<span class="person-link" onclick="event.stopPropagation(); togglePersonChip(${jsStringAttr(handle)}, 'from')">@${escapeHtml(handle)}</span>`;
+        result = result.replace(mentionPattern, () => linkHtml);
       }
 
       // 3. Highlight search keywords, skipping already added HTML tags
@@ -12222,7 +12223,7 @@ CRITICAL RULES:
         keywords.forEach(keyword => {
           const escapedKeyword = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
           // Match keywords only if they are not inside an HTML tag
-          const regex = new RegExp(`(${escapedKeyword})(?![^<]*>)`, 'gi');
+          const regex = new RegExp(`(?<!&[#\\w]{0,6})(${escapedKeyword})(?![^<]*>)`, 'gi');
           result = result.replace(regex, '<mark class="search-highlight">$1</mark>');
         });
       }
@@ -12243,7 +12244,7 @@ CRITICAL RULES:
       // Create a regex pattern for all keywords (case insensitive)
       keywords.forEach(keyword => {
         const escapedKeyword = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const regex = new RegExp(`(${escapedKeyword})`, 'gi');
+        const regex = new RegExp(`(?<!&[#\\w]{0,6})(${escapedKeyword})(?![^<]*>)`, 'gi');
         result = result.replace(regex, '<mark class="search-highlight">$1</mark>');
       });
 
@@ -12505,7 +12506,6 @@ CRITICAL RULES:
       const summarizeBtn = document.getElementById('batchSummarizeBtn');
       const replyBtn = document.getElementById('batchReplyBtn');
       const replyChevronBtn = document.getElementById('batchReplyChevronBtn');
-      const aiReplyBtn = document.getElementById('batchAiReplyBtn');
       const visibilityBtn = document.getElementById('batchVisibilityBtn');
       const visibilityBtnLabel = document.getElementById('batchVisibilityBtnLabel');
       const visibilityBtnIcon = document.getElementById('batchVisibilityBtnIcon');
@@ -12978,7 +12978,57 @@ ${commentsList}`;
       await refreshCommentsInDrawer();
     }
 
-    // Execute batch AI reply
+    /**
+     * Shows AI-written comment text in editable fields before anything is posted under the user's name.
+     * Resolves with the texts in order ('' = leave this one out), or null when cancelled.
+     */
+    function reviewCommentDrafts({ title, drafts, submitLabel }) {
+      return new Promise((resolve) => {
+        const overlay = document.createElement('div');
+        overlay.className = 'prompt-drawer-overlay open';
+        overlay.style.zIndex = '10001';
+        const popup = document.createElement('div');
+        popup.className = 'ai-assistant-popup ai-assistant-popup--centered comment-draft-review';
+        popup.setAttribute('role', 'dialog');
+        popup.setAttribute('aria-modal', 'true');
+        popup.setAttribute('aria-label', title);
+        popup.innerHTML = `
+          <div class="ai-assistant-popup-header"><span>${escapeHtml(title)}</span></div>
+          <div class="comment-draft-list">
+            ${drafts.map((draft, i) => `
+              <label class="comment-draft-item">
+                <span class="comment-draft-original">${escapeHtml(draft.original)}</span>
+                <textarea class="comment-draft-text" rows="3" data-index="${i}">${escapeHtml(draft.text)}</textarea>
+              </label>`).join('')}
+          </div>
+          <div class="ai-assistant-popup-footer">
+            <button type="button" class="ai-assistant-popup-cancel">${escapeHtml(tu('actions.comments.drawer.cancel'))}</button>
+            <button type="button" class="ai-assistant-popup-submit">${escapeHtml(submitLabel)}</button>
+          </div>`;
+        overlay.appendChild(popup);
+        document.body.appendChild(overlay);
+
+        const close = (result) => {
+          document.removeEventListener('keydown', onKeydown, true);
+          overlay.remove();
+          resolve(result);
+        };
+        const onKeydown = (e) => {
+          if (e.key !== 'Escape') return;
+          e.preventDefault();
+          e.stopPropagation();
+          close(null);
+        };
+        document.addEventListener('keydown', onKeydown, true);
+        popup.querySelector('.ai-assistant-popup-cancel').onclick = () => close(null);
+        popup.querySelector('.ai-assistant-popup-submit').onclick = () => {
+          close(Array.from(popup.querySelectorAll('.comment-draft-text'), (el) => el.value.trim()));
+        };
+        popup.querySelector('.comment-draft-text').focus();
+      });
+    }
+
+    // Draft AI replies for the selected comments, then post the ones the user approves
     async function executeBatchAiReply() {
       const instruction = document.getElementById('batchAiReplyInstruction').value.trim();
       if (!instruction) {
@@ -13000,7 +13050,7 @@ ${commentsList}`;
       const originalText = btn.innerHTML;
       btn.textContent = 'AI Thinking...';
 
-      let successCount = 0;
+      const drafts = [];
       try {
         // Build threads map for context
         const threads = new Map();
@@ -13047,8 +13097,7 @@ Generate a suitable, professional response.
               const data = await aiResponse.json();
               const aiText = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
               if (aiText) {
-                await postFigmaCommentReplyHelper(id, aiText);
-                successCount++;
+                drafts.push({ id, original: `${comment.user.handle}: ${comment.message}`, text: aiText });
               }
             }
           } catch (e) {
@@ -13056,10 +13105,38 @@ Generate a suitable, professional response.
           }
         }
 
-        showToast(`AI posted ${successCount}/${ids.length} replies`, 'success');
-        closeBatchInput();
-        document.getElementById('batchAiReplyInstruction').value = '';
-        selectedCommentIds.clear();
+        if (drafts.length === 0) {
+          showToast(tu('actions.comments.review.noDrafts'), 'error');
+          return;
+        }
+
+        const texts = await reviewCommentDrafts({
+          title: tu('actions.comments.review.batchTitle', { count: drafts.length }),
+          drafts,
+          submitLabel: tu('actions.comments.review.postReplies')
+        });
+        if (!texts) return;
+
+        const approved = drafts.map((draft, i) => ({ id: draft.id, text: texts[i] })).filter((d) => d.text);
+        let successCount = 0;
+        for (const draft of approved) {
+          try {
+            await postFigmaCommentReplyHelper(draft.id, draft.text);
+            selectedCommentIds.delete(draft.id);
+            successCount++;
+          } catch (e) {
+            console.error(`Failed to post reply to ${draft.id}:`, e);
+          }
+        }
+
+        // Comments whose reply failed stay selected so they can be retried.
+        showToast(tu('actions.comments.review.posted', { done: successCount, total: approved.length }), successCount === approved.length ? 'success' : 'warning');
+        if (successCount === approved.length) {
+          closeBatchInput();
+          const instructionInput = document.getElementById('batchAiReplyInstruction');
+          if (instructionInput) instructionInput.value = '';
+          selectedCommentIds.clear();
+        }
         await refreshCommentsInDrawer();
       } catch (err) {
         showToast(`Batch AI failed: ${err.message}`, 'error');
@@ -13418,11 +13495,11 @@ Generate a suitable, professional response.
       dropdown.className = 'mention-dropdown visible';
       dropdown.onmousedown = (e) => e.preventDefault(); // Prevent blur
       dropdown.innerHTML = filtered.map((person, index) => `
-      <div class="mention-dropdown-item" data-index="${index}" data-name="${escapeHtml(person.handle)}" onclick="cancelMentionBlur(); selectMention('${escapeHtml(person.handle).replace(/'/g, "\\'")}')">
+      <div class="mention-dropdown-item" data-index="${index}" data-name="${escapeHtml(person.handle)}" onclick="cancelMentionBlur(); selectMention(${jsStringAttr(person.handle)})">
         <div class="mention-dropdown-item-avatar" style="background: var(--accent); color: white; display: flex; align-items: center; justify-content: center; font-size: 10px; font-weight: 600;">
           ${person.img_url
-          ? `<img src="${person.img_url}" alt="${person.handle}" onerror="this.style.display='none';this.parentNode.textContent='${person.handle.substring(0, 1).toUpperCase()}'" style="width: 100%; height: 100%; object-fit: cover; border-radius: 50%;" />`
-          : person.handle.substring(0, 1).toUpperCase()
+          ? `<img src="${escapeHtml(person.img_url)}" alt="${escapeHtml(person.handle)}" onerror="this.style.display='none';this.parentNode.textContent=${jsStringAttr(person.handle.substring(0, 1).toUpperCase())}" style="width: 100%; height: 100%; object-fit: cover; border-radius: 50%;" />`
+          : escapeHtml(person.handle.substring(0, 1).toUpperCase())
         }
         </div>
         <div>
@@ -13688,6 +13765,13 @@ ${existingText ? `User's draft/notes: "${existingText}"` : ''}
         return;
       }
 
+      // Figma's API can't edit a comment, so a rewrite is post + delete. Deleting a thread's first
+      // comment takes the replies with it.
+      if (!comment.parent_id && figmaComments.some(c => c.parent_id === commentId)) {
+        showToast(tu('actions.comments.review.hasReplies'), 'warning');
+        return;
+      }
+
       // Get the token and file key
       const token = figmaPersonalTokenInput?.value?.trim() || figmaPersonalToken;
       const fileKey = figmaFileKeyInput?.value?.trim() || figmaFileKey;
@@ -13752,25 +13836,17 @@ Requirements:
           throw new Error('No response generated');
         }
 
-        // Now update the comment in Figma using the API
-        // Note: Figma API uses DELETE + POST to "edit" since there's no PUT endpoint for comments
-        // We'll delete the old comment and post a new one with the same properties
-
-        // First, delete the old comment
-        const deleteResponse = await fetch(`https://api.figma.com/v1/files/${fileKey}/comments/${commentId}`, {
-          method: 'DELETE',
-          headers: {
-            'X-Figma-Token': token
-          }
+        const reviewed = await reviewCommentDrafts({
+          title: tu('actions.comments.review.rewriteTitle'),
+          drafts: [{ original: comment.message, text: rewrittenText }],
+          submitLabel: tu('actions.comments.review.replaceComment')
         });
-
-        if (!deleteResponse.ok) {
-          throw new Error('Failed to update comment - could not delete original');
-        }
+        const finalText = reviewed?.[0];
+        if (!finalText) return;
 
         // Post the new comment with the rewritten text
         const postBody = {
-          message: rewrittenText
+          message: finalText
         };
 
         // If it's a reply, include the parent_id
@@ -13793,6 +13869,19 @@ Requirements:
         if (!postResponse.ok) {
           const error = await postResponse.json().catch(() => ({}));
           throw new Error(error.message || 'Failed to post rewritten comment');
+        }
+
+        // The new comment exists now, so the original can go. If that fails (only the author can
+        // delete a comment), take the new one back rather than leaving a duplicate.
+        const posted = await postResponse.json();
+        const deleteComment = (id) => fetch(`https://api.figma.com/v1/files/${fileKey}/comments/${id}`, {
+          method: 'DELETE',
+          headers: { 'X-Figma-Token': token }
+        });
+        const deleteResponse = await deleteComment(commentId).catch(() => null);
+        if (!deleteResponse?.ok) {
+          const undone = await deleteComment(posted.id).catch(() => null);
+          throw new Error(tu(undone?.ok ? 'actions.comments.review.notOwner' : 'actions.comments.review.duplicateLeft'));
         }
 
         showToast('Comment rewritten successfully!', 'success');
@@ -13929,14 +14018,10 @@ Requirements:
       }
     }
 
-    async function solveCommentWithAI(commentId) {
-      return movedSolveCommentWithAI(commentId);
+    async function solveCommentWithAI(commentId, text, btn) {
+      return movedSolveCommentWithAI(commentId, text, btn);
     }
 
-    // Legacy handler - no longer used but kept for compatibility
-    async function handleListAllComments(actionName, actionIcon) {
-      return movedHandleListAllComments(actionName, actionIcon);
-    }
 
     async function ensureStickiesLoaded(forceRefresh = false) {
       return movedEnsureStickiesLoaded(forceRefresh);
@@ -14476,7 +14561,7 @@ Requirements:
           isSetChild ? 'component-browser-row-set-child' : '',
         ].filter(Boolean).join(' ');
         const sourceBadgeHtml = !isSetChild
-          ? `<span class="component-browser-badge component-browser-badge--${item.source}">${item.source === 'library' ? 'Library' : 'Local'}</span>`
+          ? `<span class="component-browser-badge component-browser-badge--${item.source === 'library' ? 'library' : 'local'}">${item.source === 'library' ? 'Library' : 'Local'}</span>`
           : '';
         let titleText;
         if (isSetChild) {
@@ -14569,7 +14654,6 @@ Requirements:
       }
 
       try {
-        componentsInventoryLoading = true;
         await requestAllComponentsInventory(currentComponentsScope, forceRefresh);
         const target = document.getElementById('promptComponentsContainer');
         if (target) renderComponentsInDrawer(target);
@@ -14583,8 +14667,6 @@ Requirements:
         if (target) {
           target.innerHTML = `<div class="prompt-comments-error">Failed to load components: ${escapeHtml(error.message)}</div>`;
         }
-      } finally {
-        componentsInventoryLoading = false;
       }
     }
 
@@ -14799,9 +14881,6 @@ Requirements:
       return movedHandleSummarizeSelectedStickies(getFilteredStickiesForSummarize);
     }
 
-    async function handleListAllStickies(actionName, actionIcon) {
-      return movedHandleListAllStickies(actionName, actionIcon);
-    }
 
     // Show comments modal with enhanced UI including AI reply
     function showCommentsModal() {
@@ -14855,12 +14934,12 @@ Requirements:
                       <div class="comment-header">
                         <div class="comment-avatar">
                           ${comment.user.img_url
-                ? `<img src="${comment.user.img_url}" alt="${comment.user.handle}" onerror="this.style.display='none';this.parentNode.textContent='${comment.user.handle.substring(0, 1).toUpperCase()}'" />`
-                : comment.user.handle.substring(0, 1).toUpperCase()
+                ? `<img src="${escapeHtml(comment.user.img_url)}" alt="${escapeHtml(comment.user.handle)}" onerror="this.style.display='none';this.parentNode.textContent=${jsStringAttr(comment.user.handle.substring(0, 1).toUpperCase())}" />`
+                : escapeHtml(comment.user.handle.substring(0, 1).toUpperCase())
               }
                         </div>
                         <div class="comment-header-text">
-                          <span class="comment-author person-link" onclick="event.stopPropagation(); togglePersonChip('${escapeHtml(comment.user.handle).replace(/'/g, "\\'")}', 'from')">${escapeHtml(comment.user.handle)}</span>
+                          <span class="comment-author person-link" onclick="event.stopPropagation(); togglePersonChip(${jsStringAttr(comment.user.handle)}, 'from')">${escapeHtml(comment.user.handle)}</span>
                           ${comment.client_meta?.node_id ? `<span class="comment-attached-layer">on ${escapeHtml(cachedNodeNames[comment.client_meta.node_id] || '…')}</span>` : ''}
                         </div>
             ${isResolved ? '<span style="font-size: 10px; color: var(--success); margin-left: 4px;">✓</span>' : ''}
@@ -14925,17 +15004,17 @@ Requirements:
                               <div class="comment-header">
                                 <div class="comment-avatar">
                                   ${reply.user.img_url
-                  ? `<img src="${reply.user.img_url}" alt="${reply.user.handle}" onerror="this.style.display='none';this.parentNode.textContent='${reply.user.handle.substring(0, 1).toUpperCase()}'" />`
-                  : reply.user.handle.substring(0, 1).toUpperCase()
+                  ? `<img src="${escapeHtml(reply.user.img_url)}" alt="${escapeHtml(reply.user.handle)}" onerror="this.style.display='none';this.parentNode.textContent=${jsStringAttr(reply.user.handle.substring(0, 1).toUpperCase())}" />`
+                  : escapeHtml(reply.user.handle.substring(0, 1).toUpperCase())
                 }
                                 </div>
-                              <span class="comment-author person-link" onclick="event.stopPropagation(); togglePersonChip('${escapeHtml(reply.user.handle).replace(/'/g, "\\'")}', 'from')">${escapeHtml(reply.user.handle)}</span>
+                              <span class="comment-author person-link" onclick="event.stopPropagation(); togglePersonChip(${jsStringAttr(reply.user.handle)}, 'from')">${escapeHtml(reply.user.handle)}</span>
                               <span class="comment-date">${formatCommentDate(reply.created_at)}</span>
                             </div>
                             <div class="comment-body">${highlightAndLinkify(reply.message, '')}</div>
                               <div class="comment-reply-actions">
                                 <div class="comment-action-btn-group">
-                                  <button class="comment-action-btn" onclick="toggleQuickReplyItemInput('${comment.id}', '${reply.id}', '${escapeHtml(reply.user.handle).replace(/'/g, "\\'")}')">
+                                  <button class="comment-action-btn" onclick="toggleQuickReplyItemInput('${comment.id}', '${reply.id}', ${jsStringAttr(reply.user.handle)})">
                                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                       <path d="M3 10h10a8 8 0 0 1 8 8v4M3 10l6 6M3 10l6-6"/>
                                     </svg>
@@ -15213,41 +15292,6 @@ Requirements:
       if (replyInput) replyInput.style.display = 'none';
     }
 
-    // Reply with AI - generates AI response and posts as comment reply
-    async function replyWithAI(commentId) {
-      const comment = figmaComments.find(c => c.id === commentId);
-      if (!comment) {
-        showToast('Comment not found', 'error');
-        return;
-      }
-
-      // Build context for AI
-      const commentContext = `A team member left this comment on a Figma design:
-
-Author: ${comment.user.handle}
-Comment: "${comment.message}"
-${comment.client_meta?.node_id ? `(Attached to node: ${comment.client_meta.node_id})` : ''}
-
-Please generate a helpful, professional reply to this comment. The reply should:
-1. Acknowledge the feedback
-2. Explain what changes will be made (if applicable)
-3. Ask clarifying questions if needed
-4. Be concise and friendly
-
-Generate ONLY the reply text, nothing else.`;
-
-      // Set the chat input and trigger AI response
-      chatInput.value = commentContext;
-
-      // Store the comment ID for potential auto-posting
-      window.pendingCommentReplyId = commentId;
-
-      setMode('ask');
-      showToast('Generating AI reply...', 'info');
-
-      // Trigger send
-      sendMessage();
-    }
 
     // Handle Summarize Comments action
     async function handleSummarizeComments(actionName, actionIcon, values = {}) {
@@ -15259,7 +15303,7 @@ Generate ONLY the reply text, nothing else.`;
       try {
         // Find the Generate image task to get its configuration
         let generateTask = null;
-        for (const [category, tasks] of Object.entries(agentTasks)) {
+        for (const [, tasks] of Object.entries(agentTasks)) {
           generateTask = tasks.find(task => task.name === 'Generate image');
           if (generateTask) break;
         }
@@ -15593,6 +15637,10 @@ Generate ONLY the reply text, nothing else.`;
     }
 
     async function handleGenerateVector(values, actionName = 'Generate Vector', actionIcon = '🧩') {
+      if (isAIThinking) {
+        showToast(t('settings.messages.run.busy'), 'warning');
+        return;
+      }
       const { vectorSubject, vectorStyle, vectorVariations, vectorReferenceImage } = values;
 
       const hasSubject = vectorSubject && vectorSubject.trim() !== '';
@@ -15632,6 +15680,7 @@ Generate ONLY the reply text, nothing else.`;
       addMessage('user', displayPrompt, null, { name: actionName, icon: actionIcon });
       chatHistory.push({ role: 'user', parts: [{ text: displayPrompt }] });
 
+      const runSignal = beginAiRun();
       showThinkingIndicator(`Generating ${variations > 1 ? variations + ' vectors' : 'vector'}...`);
 
       try {
@@ -15672,6 +15721,7 @@ Generate ONLY the reply text, nothing else.`;
         console.log('[Generate Vector] Endpoint:', quiverUrl, '| Payload size:', JSON.stringify(payload).length, 'bytes');
         const endpoint = quiverUrl.replace('https://api.quiver.ai', '');
         const data = await requestQuiverFromPlugin(endpoint, payload, quiverApiKey, 180000);
+        throwIfStopped(runSignal);
         const svgs = (data?.data || [])
           .map(item => item?.svg)
           .filter(svg => typeof svg === 'string' && svg.trim() !== '');
@@ -15683,6 +15733,7 @@ Generate ONLY the reply text, nothing else.`;
         await createSvgNodes(svgs, 'Generated Vector');
         showToast('Vector generated successfully!', 'success');
       } catch (error) {
+        if (error.name === 'AbortError') return;
         console.error('Generate vector failed:', error);
         let errorMessage = error?.message || 'Unknown error';
 
@@ -15692,12 +15743,16 @@ Generate ONLY the reply text, nothing else.`;
 
         showToast(`Failed to generate vector: ${errorMessage}`, 'error');
       } finally {
-        removeThinkingIndicator();
+        endAiRun(runSignal);
       }
     }
 
     // Handle Generate Image action using Gemini Imagen API
-    async function handleGenerateImage(values, actionName, actionIcon) {
+    async function handleGenerateImage(values, actionName, actionIcon, inRun = false) {
+      if (!inRun && isAIThinking) {
+        showToast(t('settings.messages.run.busy'), 'warning');
+        return;
+      }
       const startTime = Date.now();
       const { imageSubject, imageStyle, imageModel, aspectRatio, imageResolution, imageVariations, applyToSelection, imageInput, camRotation, camTilt, camDistance, camEnabled, camLockStyle, camMode, camLightColor, lockedApplyNodeId } = values;
 
@@ -15718,7 +15773,6 @@ Generate ONLY the reply text, nothing else.`;
       const hasSubject = imageSubject && imageSubject.trim() !== '';
       const hasStyle = imageStyle && imageStyle.trim() !== '';
       const hasInput = (Array.isArray(imageInput) ? imageInput.length > 0 : !!imageInput);
-      const isDalleModel = isOpenAIImageModel(imageModel);
 
       if (actionName === 'Re-style') {
         if (!hasInput) {
@@ -15794,7 +15848,7 @@ Generate ONLY the reply text, nothing else.`;
       }
 
       if (!apiKey) {
-        const providerName = modelProvider === 'openai' ? 'OpenAI' : modelProvider === 'anthropic' ? 'Anthropic' : 'Gemini';
+        const providerName = modelProvider === 'openai' ? 'OpenAI' : 'Gemini';
         showToast(`Please configure your ${providerName} API key in Settings`, 'error');
         return;
       }
@@ -15827,6 +15881,7 @@ Generate ONLY the reply text, nothing else.`;
         ? getOpenAIDimensions(selectedRatio, selectedModel, selectedRes)
         : getDimensions(selectedRatio, selectedRes);
 
+      const runSignal = beginAiRun();
       // Show thinking indicator
       showThinkingIndicator(`Generating ${variations > 1 ? variations + ' images' : 'image'}...`);
 
@@ -15940,7 +15995,7 @@ Generate ONLY the reply text, nothing else.`;
           const effectiveApiKey = isDalleModel ? openaiApiKey : geminiApiKey;
 
           if (isDalleModel) {
-            const hasActualImage = (typeof imageInput !== 'undefined' && (Array.isArray(imageInput) ? imageInput.length > 0 : !!imageInput)) || (typeof metadata !== 'undefined' && metadata && metadata.images && (Array.isArray(metadata.images) ? metadata.images.length > 0 : !!metadata.images));
+            const hasActualImage = Array.isArray(imageInput) ? imageInput.length > 0 : !!imageInput;
             const isEdit = hasActualImage && (selectedModel.toLowerCase().includes('dall-e-2') || selectedModel.toLowerCase().includes('gpt-image') || selectedModel.toLowerCase().includes('chatgpt-image'));
 
             if (isEdit) {
@@ -15962,9 +16017,8 @@ Generate ONLY the reply text, nothing else.`;
                 formData.append('response_format', 'b64_json');
               }
 
-              const base64Raw = (typeof imageInput !== 'undefined' && imageInput)
-                ? (Array.isArray(imageInput) ? (imageInput[0].data || imageInput[0]) : (typeof imageInput === 'string' ? imageInput : null))
-                : (typeof metadata !== 'undefined' && metadata && metadata.images ? (Array.isArray(metadata.images) ? (metadata.images[0].data || metadata.images[0]) : metadata.images) : null);
+              const firstImage = Array.isArray(imageInput) ? (imageInput[0].data || imageInput[0]) : imageInput;
+              const base64Raw = typeof firstImage === 'string' ? firstImage : null;
               if (base64Raw) {
                 // Use dimensions corresponding to the requested size for resizing the reference image
                 const resized = await resizeImageForFigma(base64Raw, dims.width, dims.height, 1024);
@@ -15976,6 +16030,7 @@ Generate ONLY the reply text, nothing else.`;
 
               const response = await fetch('https://api.openai.com/v1/images/edits', {
                 method: 'POST',
+                signal: runSignal,
                 headers: { 'Authorization': `Bearer ${effectiveApiKey}` },
                 body: formData
               });
@@ -15997,11 +16052,10 @@ Generate ONLY the reply text, nothing else.`;
               // Ensure dimensions used for Figma creation match the API size
               dimensions.width = dims.width;
               dimensions.height = dims.height;
-              if (typeof finalWidth !== 'undefined') finalWidth = dims.width;
-              if (typeof finalHeight !== 'undefined') finalHeight = dims.height;
 
               const response = await fetch('https://api.openai.com/v1/images/generations', {
                 method: 'POST',
+                signal: runSignal,
                 headers: {
                   'Content-Type': 'application/json',
                   'Authorization': `Bearer ${effectiveApiKey}`
@@ -16030,6 +16084,7 @@ Generate ONLY the reply text, nothing else.`;
             const imagenModelName = selectedModel.replace(/^models\//i, '').replace(/^publishers\/google\/models\//i, '');
             const response = await fetch('https://generativelanguage.googleapis.com/v1beta/openai/images/generations', {
               method: 'POST',
+              signal: runSignal,
               headers: {
                 'Content-Type': 'application/json',
                 'Authorization': `Bearer ${effectiveApiKey}`
@@ -16075,6 +16130,7 @@ Generate ONLY the reply text, nothing else.`;
             }
 
             const data = await requestGeminiImageGeneration(modelUrl, selectedModel, parts, {
+              signal: runSignal,
               aspectRatio: selectedRatio,
               imageSize: selectedRes,
               thinkingLevel: thinkingLevel
@@ -16104,6 +16160,7 @@ Generate ONLY the reply text, nothing else.`;
         // This avoids the "Multiple candidates is not enabled" error
         const generationPromises = Array.from({ length: variations }, (_, i) => generateSingleImage(i));
         const generationResults = await Promise.all(generationPromises);
+        throwIfStopped(runSignal);
         base64ImageDatas = generationResults.map(r => r.image);
 
         removeThinkingIndicator();
@@ -16253,6 +16310,7 @@ Generate ONLY the reply text, nothing else.`;
         showToast('Images generated successfully!', 'success');
 
       } catch (error) {
+        if (error.name === 'AbortError') return;
         removeThinkingIndicator();
         let errorMessage = error.message || 'Failed to generate image';
         // Extreme safety: truncate any error message that's absurdly long
@@ -16272,6 +16330,8 @@ Generate ONLY the reply text, nothing else.`;
 
         await autoSaveAfterResponse();
         showToast(errorMessage.substring(0, 200), 'error'); // Toasts should be very short
+      } finally {
+        endAiRun(runSignal);
       }
     }
 
@@ -16457,7 +16517,11 @@ Generate ONLY the reply text, nothing else.`;
       });
     }
 
-    async function sendQuickActionMessage(prompt, noSelection, actionData, includeTokens = false, contextMode = ContextMode.SMART, metadata = null, callbacks = {}) {
+    function sendQuickActionMessage(prompt, noSelection, actionData, includeTokens = false, contextMode = ContextMode.SMART, metadata = null, callbacks = {}) {
+      return runExclusiveAiTask((signal) => sendQuickActionInRun(signal, prompt, noSelection, actionData, includeTokens, contextMode, metadata, callbacks));
+    }
+
+    async function sendQuickActionInRun(signal, prompt, noSelection, actionData, includeTokens, contextMode, metadata, callbacks) {
       if (!guardAiAction(actionData?.name || 'Quick action')) {
         return;
       }
@@ -16520,6 +16584,7 @@ Generate ONLY the reply text, nothing else.`;
           }
         }
 
+        throwIfStopped(signal);
         // Show user message with quick action display
         addMessage('user', finalPrompt, isFallback ? { type: 'PNG_DATA_URLS', data: fallbackImages } : null, actionData);
 
@@ -16704,7 +16769,7 @@ Generate ONLY the reply text, nothing else.`;
 
       if (!save) {
         // Cancel - restore original content
-        contentDiv.innerHTML = messageDiv.dataset.originalContent;
+        contentDiv.innerHTML = sanitizeHtml(messageDiv.dataset.originalContent);
         messageDiv.classList.remove('editing');
 
         requestAnimationFrame(() => {
@@ -16718,6 +16783,10 @@ Generate ONLY the reply text, nothing else.`;
       const trimmedText = newText.trim();
       if (!trimmedText) {
         showToast('Message cannot be empty', 'error');
+        return;
+      }
+      if (isAIThinking) {
+        showToast(t('settings.messages.run.busy'), 'warning');
         return;
       }
 
@@ -16759,58 +16828,15 @@ Generate ONLY the reply text, nothing else.`;
       // Store for cancel restoration
       lastUserMessage = trimmedText;
 
-      // Determine the mode from the message classes
-      const isAgentMode = messageDiv.classList.contains('mode-agent');
-      const isAuditMode = messageDiv.classList.contains('mode-audit');
-
-      // Resend the message
-      if (isAgentMode) {
-        // Use intent-based pipeline for Agent mode
-        showThinkingIndicator('Resending...');
-        setSendButtonMode(true);
-        try {
-          await executeAgentWithIntentPipeline(trimmedText);
-        } catch (error) {
-          removeThinkingIndicator();
-          setSendButtonMode(false);
-          if (error.name !== 'AbortError') {
-            showToast('Failed to resend message: ' + error.message, 'error');
-          }
-        }
-      } else if (isAuditMode) {
-        try {
-          let selectionData = [];
-          try {
-            const result = await requestSelectionData(true);
-            if (result && result.data && result.data.length > 0) {
-              selectionData = result.data;
-            }
-          } catch (e) {
-            // Silent fail - allow audit mode without selection
-          }
-          await sendToAIAudit(trimmedText, selectionData);
-        } catch (error) {
-          if (error.name !== 'AbortError') {
-            showToast('Failed to resend message: ' + error.message, 'error');
-          }
-        }
-      } else {
-        // Ask mode
-        let selectionData = null;
-        try {
-          const result = await requestSelectionData(true);
-          if (result && result.data && result.data.length > 0 && result.dataSize <= maxSelectionSize) {
-            selectionData = result.data;
-          }
-        } catch (e) {
-          // Silent fail
-        }
-        await sendToAI(trimmedText, null, selectionData);
-      }
+      await resendTextInMode(messageDiv, trimmedText);
     }
 
     // Resend a message without editing
     async function resendMessage(messageDiv) {
+      if (isAIThinking) {
+        showToast(t('settings.messages.run.busy'), 'warning');
+        return;
+      }
       const isQuickAction = messageDiv.dataset.isQuickAction === 'true';
       let textToResend;
       if (isQuickAction) {
@@ -16845,54 +16871,35 @@ Generate ONLY the reply text, nothing else.`;
       // Store for cancel restoration
       lastUserMessage = textToResend;
 
-      // Determine the mode from the message classes
+      await resendTextInMode(messageDiv, textToResend);
+    }
+
+    /** Sends text again in the mode the original message was written in. */
+    function resendTextInMode(messageDiv, text) {
       const isAgentMode = messageDiv.classList.contains('mode-agent');
       const isAuditMode = messageDiv.classList.contains('mode-audit');
-
-      // Resend the message
-      if (isAgentMode) {
-        // Use intent-based pipeline for Agent mode
+      return runExclusiveAiTask(async (signal) => {
         showThinkingIndicator('Resending...');
-        setSendButtonMode(true);
-        try {
-          await executeAgentWithIntentPipeline(textToResend);
-        } catch (error) {
-          removeThinkingIndicator();
-          setSendButtonMode(false);
-          if (error.name !== 'AbortError') {
-            showToast('Failed to resend message: ' + error.message, 'error');
-          }
-        }
-      } else if (isAuditMode) {
-        try {
-          let selectionData = [];
+        if (isAgentMode) {
           try {
-            const result = await requestSelectionData(true);
-            if (result && result.data && result.data.length > 0) {
-              selectionData = result.data;
-            }
-          } catch (e) {
-            // Silent fail - allow audit mode without selection
+            await executeAgentWithIntentPipeline(text);
+          } catch (error) {
+            if (error.name !== 'AbortError') showToast('Failed to resend message: ' + error.message, 'error');
           }
-          await sendToAIAudit(textToResend, selectionData);
-        } catch (error) {
-          if (error.name !== 'AbortError') {
-            showToast('Failed to resend message: ' + error.message, 'error');
-          }
+          return;
         }
-      } else {
-        // Ask mode
-        let selectionData = null;
+
+        let selectionData = isAuditMode ? [] : null;
         try {
           const result = await requestSelectionData(true);
-          if (result && result.data && result.data.length > 0 && result.dataSize <= maxSelectionSize) {
-            selectionData = result.data;
-          }
-        } catch (e) {
-          // Silent fail
+          const fits = isAuditMode || result?.dataSize <= maxSelectionSize;
+          if (result?.data?.length > 0 && fits) selectionData = result.data;
+        } catch (_error) {
+          // The selection is optional here.
         }
-        await sendToAI(textToResend, null, selectionData);
-      }
+        throwIfStopped(signal);
+        await (isAuditMode ? sendToAIAudit(text, selectionData) : sendToAI(text, null, selectionData));
+      });
     }
 
     // Cancel any active edit mode in the chat (used before switching chats)
@@ -16902,7 +16909,7 @@ Generate ONLY the reply text, nothing else.`;
         const contentDiv = editingMessage.querySelector('.message-content');
         // Restore original content
         if (editingMessage.dataset.originalContent) {
-          contentDiv.innerHTML = editingMessage.dataset.originalContent;
+          contentDiv.innerHTML = sanitizeHtml(editingMessage.dataset.originalContent);
         }
         contentDiv.style.minWidth = '';
         editingMessage.classList.remove('editing');
@@ -16913,6 +16920,7 @@ Generate ONLY the reply text, nothing else.`;
     function renderDrawerContent(filter = '') {
       renderSidebar();
       renderContent(filter);
+      renderCommandsLegend();
     }
 
     // Drawer open/close functions
@@ -16961,6 +16969,13 @@ Generate ONLY the reply text, nothing else.`;
       if (typeof HTMLElement !== 'undefined' && 'inert' in HTMLElement.prototype) {
         chatInputContainer.inert = false;
       }
+      // Do not leave focus on a control that has just been hidden. The button is focusable
+      // again only once the input area has faded back in.
+      setTimeout(() => {
+        if (!commandsDrawer.classList.contains('show') && commandsDrawer.contains(document.activeElement)) {
+          focusWithoutRootScroll(commandsDrawerBtn, getRootScrollOriginSnapshot());
+        }
+      }, 260);
     }
 
     // Drawer event listeners
@@ -17192,26 +17207,6 @@ Generate ONLY the reply text, nothing else.`;
     // ============================================
     // 3D CAMERA SELECTOR LOGIC
     // ============================================
-    async function ensureThreeLoaded() {
-      if (typeof THREE !== 'undefined') return true;
-
-      return new Promise((resolve) => {
-        const script = document.createElement('script');
-        script.src = 'https://unpkg.com/three@0.160.0/build/three.min.js';
-        script.onload = () => {
-          console.log("Three.js loaded via script injection.");
-          resolve(typeof THREE !== 'undefined');
-        };
-        script.onerror = () => {
-          console.error("Three.js script injection failed.");
-          resolve(false);
-        };
-        document.head.appendChild(script);
-        // Timeout after 4 seconds
-        setTimeout(() => resolve(typeof THREE !== 'undefined'), 4000);
-      });
-    }
-
     let activeCameraSelector = null;
 
     async function initCameraSelector3D() {
@@ -17284,29 +17279,6 @@ Generate ONLY the reply text, nothing else.`;
       if (wrapper.clientWidth === 0 || wrapper.clientHeight === 0) {
         console.warn("3D Wrapper has 0 dimensions, retrying in 100ms...");
         setTimeout(() => initCameraSelector3D(), 100);
-        return;
-      }
-
-      // Check if Three.js is loaded
-      const loaded = await ensureThreeLoaded();
-      if (!loaded) {
-        console.error("Three.js failed to load.");
-        wrapper.style.display = 'flex';
-        wrapper.style.alignItems = 'center';
-        wrapper.style.justifyContent = 'center';
-        wrapper.style.color = '#ff4d4d';
-        wrapper.style.fontSize = '11px';
-        wrapper.style.textAlign = 'center';
-        wrapper.style.padding = '20px';
-        wrapper.innerHTML = `
-          <div style="opacity: 0.9">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:24px;height:24px;margin-bottom:8px">
-              <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
-            </svg>
-            <p style="font-weight:600">3D Engine Restricted</p>
-            <p style="font-size:10px;margin-top:4px;opacity:0.7">The 3D visualization requires Three.js. If it doesn't appear, please check your network connection.</p>
-          </div>
-        `;
         return;
       }
 
@@ -17553,11 +17525,6 @@ Generate ONLY the reply text, nothing else.`;
       }
 
       init() {
-        if (typeof THREE === 'undefined') {
-          console.error("Three.js not loaded");
-          return;
-        }
-
         this.scene = new THREE.Scene();
         this.camera = new THREE.PerspectiveCamera(40, this.wrapper.clientWidth / this.wrapper.clientHeight, 0.1, 1000);
         this.camera.position.set(7, 5, 9);
@@ -18764,12 +18731,6 @@ Generate ONLY the reply text, nothing else.`;
       });
 
       const propertyFields = propertyEntries.map((entry) => {
-        const currentValuesLabel = entry.currentValues.length > 0
-          ? entry.currentValues.map(value => formatPropertyValueForLabel(value, entry.propertyType)).join(', ')
-          : 'None';
-        const allowedValuesLabel = entry.allowedValues.length > 0
-          ? entry.allowedValues.map(value => formatPropertyValueForLabel(value, entry.propertyType)).join(', ')
-          : 'None';
         const isValuePickerDisabled = entry.allowedValues.length <= 1;
         const valueOptions = entry.allowedValues.map(value => ({
           value: escapePromptOptionValue(value),
@@ -18946,13 +18907,12 @@ Generate ONLY the reply text, nothing else.`;
           clearTimeout(realtimePromptActionWatchdogTimer);
           realtimePromptActionWatchdogTimer = null;
         }
-        if (runId !== realtimePromptActionRunId) {
-          return;
-        }
-        realtimePromptActionInFlight = false;
-        if (realtimePromptActionQueued) {
-          realtimePromptActionQueued = false;
-          scheduleRealtimePromptAction(0);
+        if (runId === realtimePromptActionRunId) {
+          realtimePromptActionInFlight = false;
+          if (realtimePromptActionQueued) {
+            realtimePromptActionQueued = false;
+            scheduleRealtimePromptAction(0);
+          }
         }
       }
     }
@@ -19115,8 +19075,12 @@ Generate ONLY the reply text, nothing else.`;
           actionData.directAction === 'listAllComponents' ||
           actionData.directAction === 'randomizeSelectedInstances' ||
           actionData.directAction === 'imageTo4PointVector';
-        if (!hidePromptDrawerHelp && actionData.help && actionData.help.trim()) {
-          promptDrawerHelpText.textContent = localizedAction.displayHelp || actionData.help.trim();
+        const usesGoogleTranslate = isAiOffModeEnabled() && GOOGLE_TRANSLATE_ACTIONS.has(actionData.name);
+        if (usesGoogleTranslate || (!hidePromptDrawerHelp && actionData.help && actionData.help.trim())) {
+          promptDrawerHelpText.textContent = [
+            localizedAction.displayHelp || (actionData.help || '').trim(),
+            usesGoogleTranslate ? tu('actions.translate.googleNotice') : ''
+          ].filter(Boolean).join(' ');
           promptDrawerHelp.classList.remove('hidden');
         } else {
           promptDrawerHelpText.textContent = '';
@@ -19257,6 +19221,8 @@ Generate ONLY the reply text, nothing else.`;
         const savedActionHistory = !skipHistory ? promptHistory[actionData.name] : null;
         if (savedActionHistory) {
           hydratedFields = hydratedFields.map(field => {
+            // Text size always starts from the selection; a remembered size would silently resize text.
+            if (actionData.name === 'Vertical text' && field.key === 'fontSizePx') return field;
             if (savedActionHistory[field.key] !== undefined) {
               let histVal = savedActionHistory[field.key];
               if (actionData.name === 'Vertical text' && field.type === 'number' && histVal === 0) {
@@ -19874,6 +19840,7 @@ Generate ONLY the reply text, nothing else.`;
       }
       teardownImageToAsciiPreview();
       teardownImageTo4PointQuadPreview();
+      teardownVerticalTextPreview();
       promptDrawer.classList.remove('open', 'minimized', 'maximized');
       promptDrawerOverlay.classList.remove('open');
       currentPromptAction = null;
@@ -20099,23 +20066,7 @@ Generate ONLY the reply text, nothing else.`;
       renderMiniFabs();
     }
 
-    /** Check if any minimized drawer has a running action */
-    function hasRunningMinimizedAction() {
-      for (const [, entry] of minimizedDrawers) {
-        if (entry.isRunning) return true;
-      }
-      return false;
-    }
 
-    /** Mark a minimized drawer's action as complete (called when submit finishes) */
-    function clearMinimizedRunningState() {
-      for (const [id, entry] of minimizedDrawers) {
-        if (entry.isRunning) {
-          entry.isRunning = false;
-        }
-      }
-      renderMiniFabs();
-    }
 
     function maximizePromptDrawer() {
       promptDrawer.classList.remove('minimized');
@@ -20158,12 +20109,14 @@ Generate ONLY the reply text, nothing else.`;
       // ESC closes overlays/drawers/modals in priority order
       if (e.key === 'Escape') {
         let handled = false;
-        if (commandsDrawer.classList.contains('show')) {
-          closeCommandsDrawer();
+        if (settingsModal.classList.contains('show')) {
+          attemptCloseSettingsModal();
           handled = true;
-        }
-        if (promptDrawer.classList.contains('open')) {
+        } else if (promptDrawer.classList.contains('open')) {
           closePromptDrawer();
+          handled = true;
+        } else if (commandsDrawer.classList.contains('show')) {
+          closeCommandsDrawer();
           handled = true;
         }
 
@@ -20184,8 +20137,9 @@ Generate ONLY the reply text, nothing else.`;
         }
       }
 
-      // Shift+Tab cycles modes (Ask -> Agent -> Audit -> Ask)
-      if (e.key === 'Tab' && e.shiftKey) {
+      // Shift+Tab in the message box cycles modes (Ask -> Agent -> Audit -> Ask).
+      // Elsewhere it keeps its normal meaning: move focus backwards.
+      if (e.key === 'Tab' && e.shiftKey && document.activeElement === chatInput) {
         e.preventDefault();
         const modes = ['ask', 'agent', 'audit'];
         const currentIndex = modes.indexOf(currentMode);
@@ -21476,7 +21430,7 @@ Generate ONLY the reply text, nothing else.`;
               ? `<span class="icon-set-preview">${previewIcons.slice(0, 3).map(sample => {
                 // The chip renders on a white background, so bake in black rather than the
                 // theme text colour (see .icon-set-preview img in ui.css).
-                return `<img src="${TRANSPARENT_PIXEL_DATA_URL}" data-iconify-id="${escapeHtmlAttr(`${valueRaw}:${sample}`)}" data-iconify-size="20" data-iconify-color="#000000" alt="${escapeHtml(sample)}">`;
+                return `<img src="${TRANSPARENT_PIXEL_DATA_URL}" data-iconify-id="${escapeHtml(`${valueRaw}:${sample}`)}" data-iconify-size="20" data-iconify-color="#000000" alt="${escapeHtml(sample)}">`;
               }).join('')}</span>`
               : '';
 
@@ -21500,13 +21454,13 @@ Generate ONLY the reply text, nothing else.`;
             const classes = `prompt-custom-select-option${isSelected ? ' selected' : ''}${hasRichLayout ? ' with-preview' : ''}${useThumbnailLayout ? ' with-thumbnail' : ''}${showOptionCheckbox ? ' with-checkbox' : ''}${isDisabledInAiOffMode ? ' option-disabled' : ''}`;
 
             // Include provider data attribute if present (for image model selection)
-            const providerAttr = opt.provider ? ` data-provider="${escapeHtmlAttr(opt.provider)}"` : '';
+            const providerAttr = opt.provider ? ` data-provider="${escapeHtml(opt.provider)}"` : '';
 
             const optionTabIndex = isDisabledInAiOffMode ? '-1' : '0';
             const ariaDisabledAttr = isDisabledInAiOffMode ? ' aria-disabled="true"' : '';
-            const hintTextAttr = opt.hintText ? ` data-hint-text="${escapeHtmlAttr(String(opt.hintText))}"` : '';
+            const hintTextAttr = opt.hintText ? ` data-hint-text="${escapeHtml(String(opt.hintText))}"` : '';
             return `
-              <div class="${classes}" data-value="${escapeHtmlAttr(valueRaw)}" data-label="${escapeHtmlAttr(String(labelRaw).toLowerCase())}" data-text="${escapeHtmlAttr(String(labelRaw))}"${hintTextAttr}${providerAttr}${disabledAttr}${disabledTitleAttr}${ariaDisabledAttr} tabindex="${optionTabIndex}">
+              <div class="${classes}" data-value="${escapeHtml(valueRaw)}" data-label="${escapeHtml(String(labelRaw).toLowerCase())}" data-text="${escapeHtml(String(labelRaw))}"${hintTextAttr}${providerAttr}${disabledAttr}${disabledTitleAttr}${ariaDisabledAttr} tabindex="${optionTabIndex}">
                 ${showOptionCheckbox ? PROMPT_OPTION_CHECKBOX_HTML : ''}
                 ${hasRichLayout ? bodyHtml : escapeHtml(labelRaw)}
                 ${moreBtnHtml}
@@ -21642,7 +21596,7 @@ Generate ONLY the reply text, nothing else.`;
             const colorSourceBadge = getPromptColorSourceBadgeLabel(entry);
             const showDeleteBtn = isSwapFromColorField && colorEntries.length > 1;
             return `
-              <div class="prompt-color-input-wrapper" data-selected-source="${escapeHtmlAttr(colorSourceValue)}" data-selected-kind="${escapeHtmlAttr(entry.kind || 'custom')}">
+              <div class="prompt-color-input-wrapper" data-selected-source="${escapeHtml(colorSourceValue)}" data-selected-kind="${escapeHtml(entry.kind || 'custom')}">
                 <input type="color" class="prompt-color-picker" id="${fieldId}-picker-${index}" value="${colorValue}" data-field-key="${field.key}"${disabledAttr}>
                 <input type="text" class="prompt-color-hex" id="${fieldId}-hex-${index}" value="${colorValue}" placeholder="#000000" data-color-hex="${field.key}"${disabledAttr}>
                 <span class="prompt-color-source-badge"${colorSourceBadge ? '' : ' hidden'}>${escapeHtml(colorSourceBadge)}</span>
@@ -22052,6 +22006,24 @@ Generate ONLY the reply text, nothing else.`;
               <div class="ascii-preview-foot" aria-live="polite"></div>
             </div>
           `;
+        } else if (field.type === 'verticalTextPreview') {
+          fieldHtml += `
+            <div class="prompt-field prompt-field-vertical-text-preview${wrapperClass}"${conditionalAttrs}>
+              <div class="prompt-field-label-row">
+                <span class="prompt-field-label">${escapeHtml(field.label || 'Preview')}</span>
+                <span class="vertical-text-preview-meta" aria-live="polite"></span>
+                <label class="prompt-field-inline-checkbox vertical-text-preview-canvas-toggle" title="${escapeHtml(localizeActionString('Show the result on the canvas while you adjust. The original comes back when you turn this off, close the drawer, or run.'))}">
+                  <input type="checkbox" data-vertical-text-canvas-preview>
+                  <span class="prompt-field-inline-checkbox-label">${escapeHtml(localizeActionString('Show in Figma'))}</span>
+                </label>
+              </div>
+              <div class="vertical-text-preview-viewport is-empty">
+                <div class="vertical-text-preview-stage" aria-hidden="true"></div>
+                <div class="vertical-text-preview-status">${escapeHtml(localizeActionString('Loading preview...'))}</div>
+              </div>
+              <div class="vertical-text-preview-note" hidden></div>
+            </div>
+          `;
         } else if (field.type === 'quadTargetPreview') {
           fieldHtml += `
             <div class="prompt-field prompt-field-quad-target-preview${wrapperClass}"${conditionalAttrs}>
@@ -22352,6 +22324,12 @@ Generate ONLY the reply text, nothing else.`;
         teardownImageToAsciiPreview();
       }
 
+      if (currentPromptAction?.name === 'Vertical text') {
+        setupVerticalTextPreview();
+      } else {
+        teardownVerticalTextPreview();
+      }
+
       if (currentPromptAction?.directAction === 'imageTo4PointVector') {
         setupImageTo4PointQuadPreview();
       } else {
@@ -22569,7 +22547,7 @@ Generate ONLY the reply text, nothing else.`;
           const chip = document.createElement('button');
           chip.className = 'prompt-field-chip';
           chip.type = 'button';
-          chip.innerHTML = `<img src="${img.src}"> <span>${img.ref}</span>`;
+          chip.innerHTML = `<img src="${escapeHtml(img.src)}" alt=""> <span>${escapeHtml(img.ref)}</span>`;
           chip.title = tu('actions.image.refTitle', { ref: img.ref });
           chip.onclick = (e) => {
             e.preventDefault();
@@ -23293,7 +23271,6 @@ Generate ONLY the reply text, nothing else.`;
 
     function populateImageSlotWithFile(slot, file, grid, fieldKey, options = {}) {
       const { allowAutoAddReferenceSlot = true } = options;
-      const input = slot.querySelector('.prompt-image-hidden-input');
       const preview = slot.querySelector('.prompt-image-slot-preview');
 
       if (!preview) return Promise.resolve();
@@ -23306,7 +23283,6 @@ Generate ONLY the reply text, nothing else.`;
           slot.classList.add('has-image');
           // Store base64 data on the slot element
           slot.dataset.imageData = e.target.result;
-          slot.dataset.slotNumber = slot.dataset.slotNumber;
 
           if (allowAutoAddReferenceSlot) {
             const container = grid.closest('.prompt-image-upload-container');
@@ -23516,7 +23492,6 @@ Generate ONLY the reply text, nothing else.`;
 
       slots.forEach((slot, index) => {
         const newNumber = index + 1;
-        const oldId = slot.id;
         const newId = `${fieldKey}-slot-${newNumber}`;
 
         // Update IDs to maintain consistency
@@ -23639,29 +23614,6 @@ Generate ONLY the reply text, nothing else.`;
             const errData = await response.json().catch(() => ({}));
             throw new Error(errData?.error?.message || `API error: ${response.status}`);
           }
-        } else if (selectedProvider === 'anthropic') {
-          const response = await fetch('https://api.anthropic.com/v1/messages', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-api-key': apiKey,
-              'anthropic-version': '2023-06-01'
-            },
-            body: JSON.stringify({
-              model: anthropicModel || 'claude-3-5-sonnet-20240620',
-              max_tokens: maxTokens,
-              temperature: temperature,
-              system: systemPrompt,
-              messages: [{ role: 'user', content: userPrompt }]
-            })
-          });
-          if (response.ok) {
-            const data = await response.json();
-            responseText = data.content?.[0]?.text || '';
-          } else {
-            const errData = await response.json().catch(() => ({}));
-            throw new Error(errData?.error?.message || `API error: ${response.status}`);
-          }
         }
         return responseText.trim();
       } catch (error) {
@@ -23720,7 +23672,7 @@ Generate ONLY the reply text, nothing else.`;
       popup.innerHTML = `
         <div class="ai-assistant-popup-header">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-          <span>AI Assistant (${actionTitle})</span>
+          <span>AI Assistant (${escapeHtml(actionTitle)})</span>
           ${createModelSelectDropdownHTML('assistantPrompt')}
         </div>
         <textarea class="ai-assistant-popup-input" id="aiAssistantPromptInput" placeholder="Edit the prompt for AI..." rows="5"></textarea>
@@ -24199,7 +24151,6 @@ Do NOT include any preamble, explanation, or markdown formatting.`;
         const selectedTypes = btnTypeValue.split(',').filter(Boolean);
         const onlyLink = selectedTypes.length === 1 && selectedTypes[0] === 'link';
         const onlyIconBtn = selectedTypes.length === 1 && selectedTypes[0] === 'iconBtn';
-        const hasIconBtn = selectedTypes.includes('iconBtn');
 
         const hideField = (key) => {
           const el = promptDrawerFields.querySelector(`[data-field-key="${key}"]`);
@@ -24447,14 +24398,14 @@ Do NOT include any preamble, explanation, or markdown formatting.`;
 
         const previewHtml = previewIcons.length
           ? `<span class="icon-set-preview">${previewIcons.map(sample => {
-            return `<img src="${TRANSPARENT_PIXEL_DATA_URL}" data-iconify-id="${escapeHtmlAttr(`${valueRaw}:${sample}`)}" data-iconify-size="20" data-iconify-color="#000000" alt="${escapeHtmlAttr(sample)}">`;
+            return `<img src="${TRANSPARENT_PIXEL_DATA_URL}" data-iconify-id="${escapeHtml(`${valueRaw}:${sample}`)}" data-iconify-size="20" data-iconify-color="#000000" alt="${escapeHtml(sample)}">`;
           }).join('')}</span>`
           : '';
 
         const classes = `prompt-custom-select-option with-preview${showCheckbox ? ' with-checkbox' : ''}${isSelected ? ' selected' : ''}`;
 
         return `
-          <div class="${classes}" data-value="${escapeHtmlAttr(valueRaw)}" data-label="${escapeHtmlAttr(String(labelRaw).toLowerCase())}" data-text="${escapeHtmlAttr(String(labelRaw))}" tabindex="0">
+          <div class="${classes}" data-value="${escapeHtml(valueRaw)}" data-label="${escapeHtml(String(labelRaw).toLowerCase())}" data-text="${escapeHtml(String(labelRaw))}" tabindex="0">
             ${showCheckbox ? PROMPT_OPTION_CHECKBOX_HTML : ''}
             <div class="prompt-select-option-main">
               <span class="option-title">${escapeHtml(labelRaw)}</span>
@@ -24639,94 +24590,7 @@ Do NOT include any preamble, explanation, or markdown formatting.`;
       return Math.min(Math.max(num, min), max);
     }
 
-    // Parse chat shortcuts to trigger Iconify-backed icon creation without fields
-    function parseIconChatMessage(message) {
-      if (!message) return null;
-      const text = message.trim();
-      const patterns = [
-        /^\/icon\s+(.+)/i,
-        /^\/iconify\s+(.+)/i,
-        /^iconify:\s*(.+)/i,
-        /^create icon\s*:\s*(.+)/i,
-      ];
-      let desc = '';
-      for (const re of patterns) {
-        const m = text.match(re);
-        if (m && m[1]) {
-          desc = m[1].trim();
-          break;
-        }
-      }
-      if (!desc) return null;
 
-      const isSolid = /solid|filled|bold|heavy/i.test(desc);
-      const colorMatch = desc.match(/#([0-9A-Fa-f]{3,6})\b/);
-      const sizeMatch = desc.match(/(\d+)px\b/i);
-
-      // Extract cleaner description by removing color/size/style tags
-      const cleanDesc = desc
-        .replace(/#([0-9A-Fa-f]{3,6})\b/g, '')
-        .replace(/(\d+)px\b/gi, '')
-        .replace(/solid|filled|bold|heavy|outline|stroke/gi, '')
-        .trim();
-
-      // Detect if a specific icon set is mentioned (e.g., "mdi:home" or "set:lucide")
-      let iconSet = '';
-      const setMatch = cleanDesc.match(/^([a-z0-9-]+):/i);
-      let finalDesc = cleanDesc;
-
-      if (setMatch) {
-        iconSet = setMatch[1].toLowerCase();
-        finalDesc = cleanDesc.slice(setMatch[0].length).trim();
-      }
-
-      return {
-        iconSet: iconSet,
-        iconDescription: finalDesc || 'icon',
-        stylePreferences: isSolid ? ['Filled'] : ['Outline'],
-        strokeWidth: isSolid ? 0 : 2,
-        showResultsInDrawer: true,
-        size: sizeMatch ? parseInt(sizeMatch[1]) : 24,
-        color: colorMatch ? `#${colorMatch[1]} ` : '#111827',
-        useAiFallback: true,
-      };
-    }
-
-    // Parse chat shortcuts to trigger tone change action
-    function parseToneChatMessage(message) {
-      if (!message) return null;
-      const text = message.trim();
-      const patterns = [
-        /^\/tone\s+([^\s]+(?:\s+[^\s]+)*?)\s+(.+)/i,  // /tone [tone] [text]
-        /^\/tone\s+([^\s]+(?:\s+[^\s]+)*)/i,          // /tone [tone] (no text, use selection)
-        /^change.*tone.*to\s+([^\s]+(?:\s+[^\s]+)*)/i, // change tone to [tone]
-      ];
-
-      for (const re of patterns) {
-        const m = text.match(re);
-        if (m) {
-          let tone = m[1].trim();
-          let customText = m[2] ? m[2].trim() : null;
-
-          // Validate tone against known tones
-          const defaultTones = [
-            'Casual', 'Neutral', 'Funny', 'Formal', 'Academic', 'Curiosity',
-            'Urgent', 'Benefit-driven', 'Empathetic but clear', 'For Kids'
-          ];
-
-          // Check if it's a known tone or treat as custom
-          const normalizedTone = tone.charAt(0).toUpperCase() + tone.slice(1).toLowerCase();
-          const isKnownTone = defaultTones.some(t => t.toLowerCase() === normalizedTone.toLowerCase());
-
-          return {
-            tone: isKnownTone ? normalizedTone : tone,
-            customText: customText,
-            useSelection: !customText // If no custom text provided, use current selection
-          };
-        }
-      }
-      return null;
-    }
 
     // Parse chat shortcuts to trigger image generation action
     // Supports: /image <prompt>, /image 16:9 <prompt>, /image --wide <prompt>
@@ -24916,19 +24780,6 @@ Do NOT include any preamble, explanation, or markdown formatting.`;
       } : { r: 0, g: 0, b: 0 };
     }
 
-    function normalizeIconId(raw) {
-      const cleaned = (raw || '').trim();
-      if (!cleaned) return null;
-      const normalize = (s) => s.toLowerCase().replace(/[^a-z0-9_-]+/g, '-');
-      if (cleaned.includes(':')) {
-        const [prefix, name] = cleaned.split(':');
-        const p = normalize(prefix || 'mdi');
-        const n = normalize(name || '');
-        return n ? { id: `${p}:${n} `, prefix: p, name: n } : null;
-      }
-      const n = normalize(cleaned);
-      return { id: `mdi:${n} `, prefix: 'mdi', name: n };
-    }
 
     function normalizeIconSlug(text) {
       if (!text) return 'icon';
@@ -24979,6 +24830,20 @@ Do NOT include any preamble, explanation, or markdown formatting.`;
     /**
      * Rough SVG classifier: stroke/outline vs filled vs both. Not parsed as DOM — heuristic only.
      */
+    // Palette icon sets (emoji, logos, flags, coloured brand marks) paint with their own
+    // colours and never reference currentColor; monochrome sets always do. The icon grids
+    // tint previews with `filter: brightness(0) invert(1)`, which flattens a palette icon
+    // into a solid white square -- so previews need to know which kind they are holding.
+    //
+    // The currentColor test has to come first: some monochrome sets (icon-park-twotone)
+    // carry hex colours inside <mask>/<defs> while painting the artwork with currentColor,
+    // and those must stay tinted.
+    function svgIsSelfColored(svgText) {
+      if (!svgText || typeof svgText !== 'string') return false;
+      if (/currentColor/i.test(svgText)) return false;
+      return /(?:fill|stroke|stop-color)\s*[:=]\s*["']?\s*(?:#|rgba?\(|hsla?\(|url\(#)/i.test(svgText);
+    }
+
     function classifySvgIconRenderKind(svg) {
       if (!svg || typeof svg !== 'string') return 'unknown';
       const s = svg;
@@ -25096,7 +24961,7 @@ Do NOT include any preamble, explanation, or markdown formatting.`;
           }
         }
         const renderKind = rawSvg ? classifySvgIconRenderKind(rawSvg) : 'unknown';
-        return { preview: opt.previewSvg, svg: rawSvg, renderKind };
+        return { preview: opt.previewSvg, svg: rawSvg, renderKind, colored: svgIsSelfColored(rawSvg) };
       }
       if (iconPreviewCache.has(opt.id)) {
         const hit = iconPreviewCache.get(opt.id);
@@ -25113,7 +24978,9 @@ Do NOT include any preamble, explanation, or markdown formatting.`;
       if (opt.source !== 'antv' && typeof opt.id === 'string' && !opt.id.startsWith('http')) {
         const raw = await fetchIconifySvgTextRaw(opt.id, null, color);
         const renderKind = raw ? classifySvgIconRenderKind(raw) : 'unknown';
-        const result = { preview: raw ? svgToDataUrl(raw) : null, svg: raw, renderKind };
+        // `raw` already has the preview colour baked in, so only the original body tells.
+        const colored = raw ? await isIconifyIconSelfColored(opt.id) : false;
+        const result = { preview: raw ? svgToDataUrl(raw) : null, svg: raw, renderKind, colored };
         if (raw) iconPreviewCache.set(opt.id, result);
         return result;
       }
@@ -25133,7 +25000,7 @@ Do NOT include any preamble, explanation, or markdown formatting.`;
       const renderKind = raw ? classifySvgIconRenderKind(raw) : 'unknown';
       const svg = raw ? prepareSvgForFigma(raw, 24, color) : null;
       const preview = svg ? svgToDataUrl(svg) : null;
-      const result = { preview, svg: raw, renderKind };
+      const result = { preview, svg: raw, renderKind, colored: svgIsSelfColored(raw) };
       if (preview) iconPreviewCache.set(opt.id, result);
       return result;
     }
@@ -25638,21 +25505,23 @@ Do NOT include any preamble, explanation, or markdown formatting.`;
           setImagePlaceholderFallback(img, 24);
           previewBox.appendChild(img);
 
-          const applyPreviewDataUrl = dataUrl => {
+          const applyPreviewDataUrl = (dataUrl, colored = false) => {
             if (!dataUrl) {
               markIconPreviewUnavailable(img, 24);
               return;
             }
             img.style.filter = '';
             img.style.opacity = '';
+            // Palette icons opt out of the monochrome tint, which would flatten them.
+            img.classList.toggle('icon-colored', !!colored);
             img.src = dataUrl;
           };
 
           if (match.source === 'antv' || String(match.id || '').startsWith('http')) {
             loadPreviewForOption({ id: match.id, source: match.source }, textPrimaryColor)
               .then(preview => {
-                if (preview?.svg) applyPreviewDataUrl(svgToDataUrl(preview.svg));
-                else if (preview?.preview?.startsWith('data:')) applyPreviewDataUrl(preview.preview);
+                if (preview?.svg) applyPreviewDataUrl(svgToDataUrl(preview.svg), preview.colored);
+                else if (preview?.preview?.startsWith('data:')) applyPreviewDataUrl(preview.preview, preview.colored);
                 else applyPreviewDataUrl(null);
               })
               .catch(err => {
@@ -25661,7 +25530,7 @@ Do NOT include any preamble, explanation, or markdown formatting.`;
               });
           } else {
             loadIconPreviewDataUrl(match.id, textPrimaryColor, 24)
-              .then(applyPreviewDataUrl)
+              .then(preview => applyPreviewDataUrl(preview?.url || null, preview?.colored))
               .catch(err => {
                 console.warn('Failed to load icon preview', match.id, err);
                 markIconPreviewUnavailable(img, 24);
@@ -26269,7 +26138,7 @@ Do NOT include any preamble, explanation, or markdown formatting.`;
         // Walk all child elements
         const walker = doc.createTreeWalker(svgEl, NodeFilter.SHOW_ELEMENT);
         let node;
-        while (node = walker.nextNode()) {
+        while ((node = walker.nextNode())) {
           fixInlining(node);
         }
 
@@ -26593,6 +26462,13 @@ Do NOT include any preamble, explanation, or markdown formatting.`;
 
     const iconPreviewDataUrlCache = new Map();
 
+    async function isIconifyIconSelfColored(iconId) {
+      const parts = splitIconifyId(iconId);
+      if (!parts) return false;
+      const entry = await requestIconifyIconBody(parts.prefix, parts.name).catch(() => null);
+      return svgIsSelfColored(entry?.body);
+    }
+
     function loadIconPreviewDataUrl(iconId, color, size = 24) {
       const parts = splitIconifyId(iconId);
       if (!parts) return Promise.resolve(null);
@@ -26603,8 +26479,11 @@ Do NOT include any preamble, explanation, or markdown formatting.`;
         .then(entry => {
           const svg = buildSvgFromIconifyBody(entry, size, color);
           const dataUrl = svg ? svgToDataUrl(svg) : null;
-          if (!dataUrl) iconPreviewDataUrlCache.delete(cacheKey);
-          return dataUrl;
+          if (!dataUrl) {
+            iconPreviewDataUrlCache.delete(cacheKey);
+            return null;
+          }
+          return { url: dataUrl, colored: svgIsSelfColored(entry?.body) };
         })
         .catch(err => {
           iconPreviewDataUrlCache.delete(cacheKey);
@@ -26628,10 +26507,11 @@ Do NOT include any preamble, explanation, or markdown formatting.`;
       const size = Number(img.dataset.iconifySize) || 24;
       const color = img.dataset.iconifyColor || null;
       loadIconPreviewDataUrl(iconId, color, size)
-        .then(dataUrl => {
-          if (dataUrl) {
+        .then(preview => {
+          if (preview?.url) {
             img.dataset.iconifyHydrated = 'true';
-            img.src = dataUrl;
+            img.classList.toggle('icon-colored', !!preview.colored);
+            img.src = preview.url;
           } else {
             img.dataset.iconifyHydrated = 'failed';
             markIconPreviewUnavailable(img, size);
@@ -27136,41 +27016,8 @@ Do NOT include any preamble, explanation, or markdown formatting.`;
       return false;
     }
 
-    function getAvailableIconFontSearchConfigs(availabilityMap) {
-      return getConfiguredIconFontFamilies()
-        .filter(fontFamily => isIconFontFamilyAvailable(fontFamily, availabilityMap))
-        .map(fontFamily => {
-          const config = getIconFontConfig(fontFamily) || {};
-          return {
-            fontFamily,
-            searchMode: config.searchMode || 'iconify',
-            prefixes: Array.isArray(config.iconifyPrefixes) ? config.iconifyPrefixes : []
-          };
-        });
-    }
 
-    /** All configured icon sets (Iconify/API search). Inserts still use a glyph only when the font is active in Figma; otherwise SVG via Iconify. */
-    function getAllIconFontSearchConfigs() {
-      return getConfiguredIconFontFamilies().map(fontFamily => {
-        const config = getIconFontConfig(fontFamily) || {};
-        return {
-          fontFamily,
-          searchMode: config.searchMode || 'iconify',
-          prefixes: Array.isArray(config.iconifyPrefixes) ? config.iconifyPrefixes : []
-        };
-      });
-    }
 
-    function formatIconFontAvailabilityMessage(availabilityMap) {
-      const configuredFamilies = getConfiguredIconFontFamilies();
-      const availableFamilies = configuredFamilies
-        .filter(name => isIconFontFamilyAvailable(name, availabilityMap))
-        .map(name => getIconFontConfig(name)?.displayName || name);
-      if (availableFamilies.length > 0) {
-        return `Available icon fonts in this Figma file: ${availableFamilies.join(', ')}.`;
-      }
-      return `None of the configured icon fonts are available in this Figma file. Install or enable one of: ${configuredFamilies.map(name => getIconFontConfig(name)?.displayName || name).join(', ')}.`;
-    }
 
     function parseIconNameFromId(iconId) {
       if (typeof iconId !== 'string') return '';
@@ -27193,12 +27040,6 @@ Do NOT include any preamble, explanation, or markdown formatting.`;
       return getIconFontConfig(fontFamilyName)?.defaultStyle || 'Regular';
     }
 
-    function getIconFontCssWeight(fontFamilyName, fontStyle) {
-      if (fontFamilyName === 'Font Awesome 5 Free' || fontFamilyName === 'Font Awesome 6 Free') {
-        return fontStyle === 'Solid' ? '900' : '400';
-      }
-      return '400';
-    }
 
     function buildMaterialIconNameCandidates(iconName) {
       const normalized = (iconName || '').toLowerCase().trim();
@@ -27443,44 +27284,7 @@ Do NOT include any preamble, explanation, or markdown formatting.`;
       return { text: '?', mode: 'fallback' };
     }
 
-    async function searchIconifyAcrossPrefixes(prefixes, query, limit = 20, fontFamily = null) {
-      const allResults = [];
-      for (const prefix of prefixes || []) {
-        const url = new URL('https://api.iconify.design/search');
-        url.searchParams.set('query', query);
-        url.searchParams.set('prefix', prefix);
-        url.searchParams.set('limit', String(limit));
-        try {
-          const res = await fetch(url.toString(), { cache: 'no-store' });
-          if (!res.ok) continue;
-          const data = await res.json();
-          const icons = Array.isArray(data?.icons) ? data.icons : [];
-          for (const id of icons) {
-            if (typeof id === 'string' && id.includes(':')) {
-              allResults.push({ id, label: id, source: 'iconfont', fontFamily });
-            }
-          }
-        } catch (err) {
-          console.warn('Iconify icon-font search failed for prefix', prefix, err);
-        }
-      }
 
-      const unique = new Map();
-      allResults.forEach(item => {
-        if (item?.id && !unique.has(`${item.fontFamily || ''}:${item.id}`)) unique.set(`${item.fontFamily || ''}:${item.id}`, item);
-      });
-      return Array.from(unique.values());
-    }
-
-    function matchesMaterialSymbolVariant(iconId, fontFamilyName) {
-      const iconName = parseIconNameFromId(iconId);
-      if (!iconName) return false;
-      const config = getIconFontConfig(fontFamilyName);
-      const variant = config?.materialSymbolVariant;
-      if (variant === 'rounded') return /-rounded$/i.test(iconName);
-      if (variant === 'sharp') return /-sharp$/i.test(iconName);
-      return !/-rounded$/i.test(iconName) && !/-sharp$/i.test(iconName);
-    }
 
     function normalizeCreateIconSearchRaw(value) {
       return String(value || '')
@@ -27497,9 +27301,6 @@ Do NOT include any preamble, explanation, or markdown formatting.`;
         .filter(Boolean);
     }
 
-    function normalizeCreateIconSearchCanonical(value) {
-      return tokenizeCreateIconSearch(value).join(' ');
-    }
 
     function normalizeCreateIconSearchJoined(value) {
       return tokenizeCreateIconSearch(value).join('');
@@ -27732,10 +27533,6 @@ Do NOT include any preamble, explanation, or markdown formatting.`;
       return terms;
     }
 
-    function scoreIconFontMatch(name, queries) {
-      const info = getBestCreateIconMatchInfo(name, queries);
-      return info ? info.score : 0;
-    }
 
     function buildLocalIconFontId(fontFamily, name) {
       const config = getIconFontConfig(fontFamily) || {};
@@ -27794,13 +27591,7 @@ Do NOT include any preamble, explanation, or markdown formatting.`;
       return results.slice(0, Math.max(1, limit));
     }
 
-    async function searchMaterialIconsByCodepoints(query, limit = 20, fontFamily = 'Material Icons') {
-      return searchLocalIconFontNames([query], limit, fontFamily);
-    }
 
-    async function searchMaterialSymbolsByVariant(query, limit = 20, fontFamily = 'Material Symbols Outlined') {
-      return searchLocalIconFontNames([query], limit, fontFamily);
-    }
 
     function collectIconifyCollectionIconNames(collectionData) {
       const iconsList = [];
@@ -28252,29 +28043,6 @@ TECHNICAL RULES:
             const errData = await response.json().catch(() => ({}));
             apiError = errData?.error?.message || `API error: ${response.status}`;
           }
-        } else if (selectedProvider === 'anthropic') {
-          const response = await fetch('https://api.anthropic.com/v1/messages', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-api-key': apiKey,
-              'anthropic-version': '2023-06-01'
-            },
-            body: JSON.stringify({
-              model: anthropicModel || 'claude-sonnet-4-20250514',
-              max_tokens: 2048,
-              temperature: 0.1,
-              system: systemPrompt,
-              messages: [{ role: 'user', content: userPrompt }]
-            })
-          });
-          if (response.ok) {
-            const data = await response.json();
-            responseText = data.content?.[0]?.text || '';
-          } else {
-            const errData = await response.json().catch(() => ({}));
-            apiError = errData?.error?.message || `API error: ${response.status}`;
-          }
         }
 
         if (apiError) {
@@ -28346,26 +28114,6 @@ Respond with ONLY the slug in lowercase hyphenated form (e.g., calendar-check). 
           if (response.ok) {
             const data = await response.json();
             responseText = data.choices?.[0]?.message?.content || '';
-          }
-        } else if (selectedProvider === 'anthropic') {
-          const response = await fetch('https://api.anthropic.com/v1/messages', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-api-key': apiKey,
-              'anthropic-version': '2023-06-01'
-            },
-            body: JSON.stringify({
-              model: anthropicModel || 'claude-sonnet-4-20250514',
-              max_tokens: 60,
-              temperature: 0,
-              system: systemPrompt,
-              messages: [{ role: 'user', content: userPrompt }]
-            })
-          });
-          if (response.ok) {
-            const data = await response.json();
-            responseText = data.content?.[0]?.text || '';
           }
         }
 
@@ -28578,7 +28326,7 @@ Respond with ONLY the slug in lowercase hyphenated form (e.g., calendar-check). 
       } else {
         showThinkingIndicator('Searching for icons...');
       }
-      setSendButtonMode(true);
+      const runSignal = beginAiRun();
       try {
         if (!matches.length && iconApiSource === 'iconfont') {
           if (useDrawerPicker) {
@@ -28685,6 +28433,7 @@ Respond with ONLY the slug in lowercase hyphenated form (e.g., calendar-check). 
           clearCreateIconDrawerLoadingState();
         }
 
+        throwIfStopped(runSignal);
         const target = matches[0];
         const iconId = target?.id || `${iconSet || 'mdi'}:${slug}`;
         if (iconApiSource === 'iconfont') {
@@ -28693,6 +28442,7 @@ Respond with ONLY the slug in lowercase hyphenated form (e.g., calendar-check). 
           await createIconFromId(iconId, { size, useAiFallback, fallbackHint: aiContext, actionMeta });
         }
       } catch (err) {
+        if (err.name === 'AbortError') return;
         console.error('Create icon action failed', err);
         if (useDrawerPicker) {
           clearCreateIconDrawerLoadingState();
@@ -28702,8 +28452,7 @@ Respond with ONLY the slug in lowercase hyphenated form (e.g., calendar-check). 
         chatHistory.push({ role: 'model', parts: [{ text: 'Failed to create icon.' }] });
         await autoSaveAfterResponse();
       } finally {
-        removeThinkingIndicator();
-        setSendButtonMode(false);
+        endAiRun(runSignal);
       }
     }
 
@@ -28760,7 +28509,7 @@ Respond with ONLY the slug in lowercase hyphenated form (e.g., calendar-check). 
       await autoSaveAfterResponse();
 
       showThinkingIndicator('Searching and building icons...');
-      setSendButtonMode(true);
+      const runSignal = beginAiRun();
 
       // Returns the ranked matches for one keyword, best first, so the caller can take
       // as many as the "Icons per keyword" setting asks for.
@@ -28889,6 +28638,7 @@ Respond with ONLY the slug in lowercase hyphenated form (e.g., calendar-check). 
 
       try {
         for (const keyword of keywords) {
+          throwIfStopped(runSignal);
           try {
             const { matches } = await resolveKeywordMatches(keyword);
             const picked = matches.slice(0, matchesPerKeyword);
@@ -28959,6 +28709,7 @@ Respond with ONLY the slug in lowercase hyphenated form (e.g., calendar-check). 
           }
         }
 
+        throwIfStopped(runSignal);
         if (!iconsPayload.length) {
           const failText = `No icons could be created for: ${keywords.join(', ')}.`;
           showToast(failText, 'error');
@@ -28998,14 +28749,14 @@ Respond with ONLY the slug in lowercase hyphenated form (e.g., calendar-check). 
         await autoSaveAfterResponse();
         showToast(resultText, skipped.length ? 'info' : 'success');
       } catch (err) {
+        if (err.name === 'AbortError') return;
         console.error('Batch create icons action failed', err);
         showToast('Failed to batch create icons.', 'error');
         addMessage('bot', 'Failed to batch create icons.');
         chatHistory.push({ role: 'model', parts: [{ text: 'Failed to batch create icons.' }] });
         await autoSaveAfterResponse();
       } finally {
-        removeThinkingIndicator();
-        setSendButtonMode(false);
+        endAiRun(runSignal);
       }
     }
 
@@ -29310,8 +29061,6 @@ Respond with ONLY the slug in lowercase hyphenated form (e.g., calendar-check). 
 
       // Add drag-to-select functionality
       let isDragging = false;
-      let dragStartX = 0;
-      let dragStartY = 0;
       let selectionRect = null;
       let dragStartElement = null;
 
@@ -29568,7 +29317,6 @@ Respond with ONLY the slug in lowercase hyphenated form (e.g., calendar-check). 
 
         const BATCH_SIZE = 400;
         const totalIcons = iconIds.length;
-        let processedIcons = 0;
         let batchIndex = 0;
 
         showThinkingIndicator('Processing icons...');
@@ -29622,7 +29370,6 @@ Respond with ONLY the slug in lowercase hyphenated form (e.g., calendar-check). 
                 await new Promise(resolve => setTimeout(resolve, 100));
               }
 
-              processedIcons += batchSize;
               batchIndex++;
             }
           }
@@ -29645,38 +29392,7 @@ Respond with ONLY the slug in lowercase hyphenated form (e.g., calendar-check). 
       }
     }
 
-    // Run image generation action from chat shortcut
-    async function runGenerateImageAction(values, actionMeta) {
-      await handleGenerateImage(values, actionMeta?.name || 'Generate image', actionMeta?.icon || '🖼️');
-    }
 
-    async function runToneChangeAction(values, actionMeta) {
-      try {
-        const tone = values.tone;
-        const customText = values.customText;
-        const useSelection = values.useSelection;
-
-        // Build the prompt using the template
-        let prompt = `Rewrite the selected text with a ${tone} tone. Keep meaning; adjust word choice, phrasing, and style to match the tone. Preserve any critical details.`;
-
-        // If custom text is provided, modify the prompt to use it instead of selection
-        if (customText) {
-          prompt = `Rewrite the following text with a ${tone} tone. Keep meaning; adjust word choice, phrasing, and style to match the tone. Preserve any critical details.\n\nText: "${customText}"`;
-        }
-
-        // Apply language guard for text actions
-        const finalPrompt = `${prompt}\n\n${DEFAULT_LANGUAGE_GUARD_PROMPT}`;
-
-        // Send as quick action - use noSelection=true if custom text provided, false if using selection
-        await sendQuickActionMessage(finalPrompt, customText ? true : false, actionMeta);
-
-      } catch (error) {
-        console.error('Tone change action failed', error);
-        showToast('Failed to change tone.', 'error');
-        addMessage('bot', 'Failed to change tone.');
-        chatHistory.push({ role: 'model', parts: [{ text: 'Failed to change tone.' }] });
-      }
-    }
 
     async function runGeneratePaletteAction(values, actionMeta) {
       const paletteType = values.paletteType || 'primary';
@@ -29735,7 +29451,7 @@ Return as JSON with colors array containing objects with {name: "${groupName}-50
           baseColor = normalizeHexColor(values.vizColor || '#3B82F6');
           prompt = `Generate complementary/analogous colors for data visualization based on the base color ${baseColor}. Create 6-8 colors that work well together for charts and graphs. Use "${groupName}" as the group prefix. Return as JSON with colors array containing objects with {name: "${groupName}-Color-1", hex: "#hexcode"} format.`;
           break;
-        case 'fullSystem':
+        case 'fullSystem': {
           const systemDescription = (values.systemDescription || '').trim();
           const useDefaultTailwind = !systemDescription;
 
@@ -29815,6 +29531,7 @@ Return as JSON with colors array containing objects with hierarchical names. Use
 {"name": "Semantic/Status/Success-light", "hex": "#hexcode"}`;
           }
           break;
+        }
       }
 
       const userText = `Generate ${paletteType} color palette${baseColor ? ` from ${baseColor}` : ''}${paletteType === 'fullSystem' ? ` for: ${values.systemDescription}` : ''}`;
@@ -29823,7 +29540,7 @@ Return as JSON with colors array containing objects with hierarchical names. Use
       await autoSaveAfterResponse();
 
       showThinkingIndicator('Generating palette...');
-      setSendButtonMode(true);
+      const runSignal = beginAiRun();
 
       try {
         // Check if settings are loaded
@@ -29838,27 +29555,23 @@ Return as JSON with colors array containing objects with hierarchical names. Use
           return;
         }
 
-        // Create abort controller for this request
-        const abortController = new AbortController();
-        const signal = abortController.signal;
+        const signal = runSignal;
 
         let aiResponse;
 
         try {
           switch (selectedProvider) {
-            case 'gemini':
+            case 'gemini': {
               const geminiResult = await sendToGeminiAgent(prompt, 'You are a color palette expert. Generate color palettes in JSON format only. Do not include any explanation or additional text.', apiKey, signal);
               aiResponse = geminiResult.text;
               break;
+            }
             case 'openai':
-            case 'ollama':
+            case 'ollama': {
               const openaiResult = await sendToOpenAIAgent(prompt, 'You are a color palette expert. Generate color palettes in JSON format only. Do not include any explanation or additional text.', apiKey, signal);
               aiResponse = openaiResult.text;
               break;
-            case 'anthropic':
-              const anthropicResult = await sendToAnthropicAgent(prompt, 'You are a color palette expert. Generate color palettes in JSON format only. Do not include any explanation or additional text.', apiKey, signal);
-              aiResponse = anthropicResult.text;
-              break;
+            }
             default:
               throw new Error('Unknown provider');
           }
@@ -29872,6 +29585,7 @@ Return as JSON with colors array containing objects with hierarchical names. Use
           return;
         }
 
+        throwIfStopped(runSignal);
         // Parse the AI response to extract colors
         let colors = [];
         try {
@@ -29999,14 +29713,14 @@ Return as JSON with colors array containing objects with hierarchical names. Use
         }
 
       } catch (err) {
+        if (err.name === 'AbortError') return;
         console.error('Generate palette action failed', err);
         showToast('Failed to generate palette.', 'error');
         addMessage('bot', 'Failed to generate color palette.');
         chatHistory.push({ role: 'model', parts: [{ text: 'Failed to generate color palette.' }] });
         await autoSaveAfterResponse();
       } finally {
-        removeThinkingIndicator();
-        setSendButtonMode(false);
+        endAiRun(runSignal);
       }
     }
 
@@ -30014,7 +29728,7 @@ Return as JSON with colors array containing objects with hierarchical names. Use
       const name = (values.name || '').trim();
 
       showThinkingIndicator('Converting to component set...');
-      setSendButtonMode(true);
+      const runSignal = beginAiRun();
 
       try {
         const commands = [
@@ -30035,8 +29749,7 @@ Return as JSON with colors array containing objects with hierarchical names. Use
         console.error('Turn into component set action failed', err);
         showToast('Failed to convert to component set.', 'error');
       } finally {
-        removeThinkingIndicator();
-        setSendButtonMode(false);
+        endAiRun(runSignal);
       }
     }
 
@@ -30131,7 +29844,7 @@ Return as JSON with colors array containing objects with hierarchical names. Use
       }
 
       showThinkingIndicator('Adding component property...');
-      setSendButtonMode(true);
+      const runSignal = beginAiRun();
 
       try {
         const addCommands = targetCommands.map((target) => ({
@@ -30186,8 +29899,7 @@ Return as JSON with colors array containing objects with hierarchical names. Use
         console.error('Add property action failed:', error);
         showToast(error.message || `Failed to run ${actionMeta?.name || 'Add property'}`, 'error');
       } finally {
-        removeThinkingIndicator();
-        setSendButtonMode(false);
+        endAiRun(runSignal);
         updatePromptDrawerSubmitState(values);
       }
     }
@@ -30233,7 +29945,7 @@ Return as JSON with colors array containing objects with hierarchical names. Use
       }
 
       showThinkingIndicator(propertyAction === 'remove' ? 'Removing component property...' : 'Editing component property...');
-      setSendButtonMode(true);
+      const runSignal = beginAiRun();
 
       try {
         let commands = [];
@@ -30307,8 +30019,7 @@ Return as JSON with colors array containing objects with hierarchical names. Use
         console.error('Edit / remove property action failed:', error);
         showToast(error.message || `Failed to run ${actionMeta?.name || 'Edit / remove property'}`, 'error');
       } finally {
-        removeThinkingIndicator();
-        setSendButtonMode(false);
+        endAiRun(runSignal);
         updatePromptDrawerSubmitState(values);
       }
     }
@@ -30321,7 +30032,7 @@ Return as JSON with colors array containing objects with hierarchical names. Use
       const total = btnTypes.length * btnStyles.length * sizes.length * states.length;
 
       showThinkingIndicator(`Creating button component set (${total} variants)...`);
-      setSendButtonMode(true);
+      const runSignal = beginAiRun();
 
       try {
         // Pre-fetch icon SVGs from Iconify if specified
@@ -30363,8 +30074,34 @@ Return as JSON with colors array containing objects with hierarchical names. Use
         console.error('Create button component set action failed', err);
         showToast('Failed to create button component set.', 'error');
       } finally {
-        removeThinkingIndicator();
-        setSendButtonMode(false);
+        endAiRun(runSignal);
+      }
+    }
+
+    async function runCreateGridLinesAction(values) {
+      const squareGrid = values.mode === 'squareGrid';
+      const command = {
+        action: 'createGridLines',
+        mode: squareGrid ? 'squareGrid' : 'totalSize',
+        color: normalizeHexColor(values.color || '#E5E7EB'),
+        strokeWeight: clampNumber(values.strokeWeight ?? 1, 0.5, 100),
+        ...(squareGrid
+          ? {
+              rows: clampNumber(values.rows ?? 6, 1, 200),
+              cols: clampNumber(values.cols ?? 6, 1, 200),
+              squareSize: clampNumber(values.squareSize ?? 50, 1, 10000)
+            }
+          : {
+              count: clampNumber(values.count ?? 5, 1, 50),
+              length: clampNumber(values.length ?? 400, 10, 50000)
+            })
+      };
+
+      const runSignal = beginAiRun();
+      try {
+        await executeCommands([command]);
+      } finally {
+        endAiRun(runSignal);
       }
     }
 
@@ -30378,7 +30115,7 @@ Return as JSON with colors array containing objects with hierarchical names. Use
       const color = normalizeHexColor(values.color || '#9CA3AF');
 
       showThinkingIndicator('Creating placeholders...');
-      setSendButtonMode(true);
+      const runSignal = beginAiRun();
 
       try {
         const command = {
@@ -30404,8 +30141,7 @@ Return as JSON with colors array containing objects with hierarchical names. Use
         chatHistory.push({ role: 'model', parts: [{ text: 'Failed to create placeholders.' }] });
         await autoSaveAfterResponse();
       } finally {
-        removeThinkingIndicator();
-        setSendButtonMode(false);
+        endAiRun(runSignal);
       }
     }
 
@@ -30443,7 +30179,7 @@ Return as JSON with colors array containing objects with hierarchical names. Use
       }
 
       showThinkingIndicator('Creating grid...');
-      setSendButtonMode(true);
+      const runSignal = beginAiRun();
 
       try {
         // Send command to main plugin code
@@ -30499,14 +30235,13 @@ Return as JSON with colors array containing objects with hierarchical names. Use
         chatHistory.push({ role: 'model', parts: [{ text: 'Failed to create grid.' }] });
         await autoSaveAfterResponse();
       } finally {
-        removeThinkingIndicator();
-        setSendButtonMode(false);
+        endAiRun(runSignal);
       }
     }
 
     async function runFlattenStructureAction(values, actionMeta) {
       showThinkingIndicator('Flattening structure...');
-      setSendButtonMode(true);
+      const runSignal = beginAiRun();
       try {
         await executeCommands([{ action: 'flattenSingleChildGroups' }]);
         const botText = 'Flattened single-child groups under the selection.';
@@ -30520,14 +30255,13 @@ Return as JSON with colors array containing objects with hierarchical names. Use
         chatHistory.push({ role: 'model', parts: [{ text: 'Failed to flatten structure.' }] });
         await autoSaveAfterResponse();
       } finally {
-        removeThinkingIndicator();
-        setSendButtonMode(false);
+        endAiRun(runSignal);
       }
     }
 
     async function runEasyWrapperAction(values, actionMeta) {
       showThinkingIndicator('Wrapping selection...');
-      setSendButtonMode(true);
+      const runSignal = beginAiRun();
       const mode = values.mode || 'each';
       const isConvert = mode === 'convert';
       const isSameParentTogether = mode === 'sameParentTogether';
@@ -30569,8 +30303,7 @@ Return as JSON with colors array containing objects with hierarchical names. Use
         chatHistory.push({ role: 'model', parts: [{ text: msg }] });
         await autoSaveAfterResponse();
       } finally {
-        removeThinkingIndicator();
-        setSendButtonMode(false);
+        endAiRun(runSignal);
       }
     }
 
@@ -31589,8 +31322,7 @@ Respond ONLY with a JSON object containing the "commands" array. Ensure each nod
     let noAiOverlayVisible = false;
     let noAiOverlayCards = [];
     let noAiOverlayTitle = 'No-AI Results';
-    let noAiOverlaySubtitle = 'Deterministic local quick action output';
-    let selectedArchiveChatId = null;
+    let noAiOverlaySubtitle = tu('actions.noAi.resultsSubtitle');
 
     function extractTextFromMessagePart(part) {
       if (typeof part?.text === 'string') return part.text;
@@ -31694,7 +31426,6 @@ Respond ONLY with a JSON object containing the "commands" array. Ensure each nod
 
     function showNoAiLocalResultCard(markdownText, options = {}) {
       if (!isAiOffModeEnabled()) return;
-      selectedArchiveChatId = null;
       const title = options.title || 'Local Result';
       const timestampLabel = formatChatDate(Date.now());
       const quickActionName = options.quickActionName || title;
@@ -31712,7 +31443,7 @@ Respond ONLY with a JSON object containing the "commands" array. Ensure each nod
         }
       ], {
         title: 'No-AI Results',
-        subtitle: 'Deterministic local quick action output'
+        subtitle: tu('actions.noAi.resultsSubtitle')
       });
       const shouldAutoOpen = options.autoOpen !== false;
       setNoAiOverlayVisible(shouldAutoOpen);
@@ -31738,7 +31469,7 @@ Respond ONLY with a JSON object containing the "commands" array. Ensure each nod
     function buildArchiveMessagesFromHtml(messagesHtml) {
       if (typeof messagesHtml !== 'string' || !messagesHtml.trim()) return null;
       const container = document.createElement('div');
-      container.innerHTML = messagesHtml;
+      container.innerHTML = sanitizeHtml(messagesHtml);
       const messageEls = container.querySelectorAll('.message.user, .message.bot');
       if (!messageEls.length) return null;
       const thread = [];
@@ -31749,7 +31480,7 @@ Respond ONLY with a JSON object containing the "commands" array. Ensure each nod
               role: 'user',
               quickAction: {
                 name: el.dataset.actionName || 'Quick Action',
-                icon: el.dataset.actionIcon || ''
+                icon: sanitizeHtml(el.dataset.actionIcon || '')
               }
             });
             return;
@@ -31779,7 +31510,6 @@ Respond ONLY with a JSON object containing the "commands" array. Ensure each nod
 
     function setNoAiOverlayFromArchiveChat(chat) {
       if (!chat) return;
-      selectedArchiveChatId = chat.id;
 
       let threadMessages = buildArchiveMessagesFromHtml(chat.messagesHtml);
       if (!threadMessages) {
@@ -32676,26 +32406,10 @@ Respond ONLY with a JSON object containing the "commands" array. Ensure each nod
           });
           break;
         case 'Vertical text': {
-          const lhRaw = values.lineHeightPx;
-          const lineHeightPx = typeof lhRaw === 'number' && Number.isFinite(lhRaw) && lhRaw > 0
-            ? lhRaw
-            : (() => {
-                const p = parseFloat(String(lhRaw ?? '').trim());
-                return Number.isFinite(p) && p > 0 ? p : 0;
-              })();
           result = await runLocalActionRequest({
             requestType: 'local-verticalize-text',
             resultType: 'local-verticalize-text-result',
-            payload: {
-              heightPx: parseFloat(values.heightPx) || 0,
-              columnTextCount: parseInt(values.columnTextCount) || 0,
-              useVerticalColumns: values.useVerticalColumns === true,
-              verticalColumns: parseInt(values.verticalColumns) || 0,
-              lineHeightPx,
-              keepCurrentFontStyle: values.keepCurrentFontStyle === true,
-              keepManualLineBreaks: values.keepManualLineBreaks !== false,
-              unicodeVerticalPunctuation: values.unicodeVerticalPunctuation === true
-            },
+            payload: buildVerticalTextRequestPayload(values),
             errorPrefixes: ['Verticalize text failed', 'Please select at least one text layer.']
           });
           break;
@@ -32737,6 +32451,9 @@ Respond ONLY with a JSON object containing the "commands" array. Ensure each nod
       };
       return map[label] || 'en';
     }
+
+    /** Actions that use Google Translate when AI is off. They send text off the device. */
+    const GOOGLE_TRANSLATE_ACTIONS = new Set(['Translate text', 'Translate naming']);
 
     async function runGoogleTranslateQuickAction(actionName, values) {
       const target = mapQuickActionTargetLanguageToGoogleCode(values.targetLanguage || 'English');
@@ -33646,7 +33363,6 @@ Respond ONLY with a JSON object containing the "commands" array. Ensure each nod
       const w = sess.targetW;
       const h = sess.targetH;
       const kw = sess.keywordsSnapshot;
-      const ito = sess.itunesFillOptions || {};
 
       if (svc === 'unsplash') {
         const page = sess.apiNextPage;
@@ -34510,8 +34226,9 @@ Respond ONLY with a JSON object containing the "commands" array. Ensure each nod
     function showToastWithReroll(message) {
       clearToastTimer();
 
-      currentToastCopyText = String(message ?? '');
-      toastMessage.innerHTML = `${message} <button id="rerollBtn" style="
+      const text = localizeStatusMessage(message);
+      currentToastCopyText = text;
+      toastMessage.innerHTML = `${escapeHtml(text)} <button id="rerollBtn" style="
         margin-left: 8px;
         padding: 2px 8px;
         border: 1px solid currentColor;
@@ -34552,16 +34269,24 @@ Respond ONLY with a JSON object containing the "commands" array. Ensure each nod
 
       const items = attributions.map(a => {
         const isItunes = a.service === 'Apple iTunes';
+        const link = (url, text) => {
+          const href = safeLinkUrl(url);
+          return href
+            ? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener" style="color:var(--link)">${escapeHtml(text)}</a>`
+            : escapeHtml(text);
+        };
+        const author = link(a.photographerUrl, a.photographerName);
+        const source = link(a.sourceUrl, a.service);
         const label = isItunes
-          ? `Artwork (promotional): <a href="${a.photographerUrl}" target="_blank" style="color:var(--accent)">${a.photographerName}</a> · <a href="${a.sourceUrl}" target="_blank" style="color:var(--accent)">${a.service}</a>`
-          : `Photo by <a href="${a.photographerUrl}" target="_blank" style="color:var(--accent)">${a.photographerName}</a> on <a href="${a.sourceUrl}" target="_blank" style="color:var(--accent)">${a.service}</a>`;
-        const detailsHref = `<a href="${a.photoUrl}" target="_blank" style="color:var(--accent);font-size:11px">${isItunes ? 'View on App Store / iTunes →' : `View photo on ${a.service} →`}</a>`;
+          ? `Artwork (promotional): ${author} · ${source}`
+          : `Photo by ${author} on ${source}`;
+        const detailsHref = link(a.photoUrl, isItunes ? 'View on App Store / iTunes →' : `View photo on ${a.service} →`);
         return {
-          label,
+          labelHtml: label,
           value: addedToCanvas ? `Canvas: "${a.nodeName}"` : `Applied to "${a.nodeName}"`,
           nodeId: a.nodeId,
           status: 'success',
-          details: detailsHref,
+          detailsHtml: detailsHref,
         };
       });
 
@@ -37803,7 +37528,8 @@ Example structure:
     function applySettings(settings) {
       currentSettingsLocale = normalizeSettingsLocale(settings?.language || DEFAULT_SETTINGS_LOCALE);
       const savedProvider = settings?.provider || 'gemini';
-      const normalizedProvider = savedProvider === 'off' ? 'gemini' : savedProvider;
+      // 'off' is the old AI-off value; other unknown values come from providers that were removed.
+      const normalizedProvider = ['gemini', 'openai', 'ollama'].includes(savedProvider) ? savedProvider : 'gemini';
       const savedAiOffMode = settings?.aiOffMode === true || savedProvider === 'off';
       const savedUiScale = normalizeUiScale(settings?.uiScale ?? 100);
       selectedProvider = normalizedProvider;
@@ -37817,8 +37543,6 @@ Example structure:
       ollamaApiKey = settings?.ollamaApiKey || '';
       ollamaModel = settings?.ollamaModel || DEFAULT_OLLAMA_CHAT_MODEL;
       ollamaShowLocalModelsInAssistantMenu = settings?.ollamaShowLocalModelsInAssistantMenu !== false;
-      anthropicApiKey = settings?.anthropicApiKey || '';
-      anthropicModel = settings?.anthropicModel || 'claude-sonnet-4-20250514';
       cssFormat = settings?.cssFormat || 'classes';
       figmaPersonalToken = settings?.figmaPersonalToken || '';
       quiverApiKey = settings?.quiverApiKey || '';
@@ -37847,16 +37571,14 @@ Example structure:
         enabledModels = {
           gemini: deduplicateModelIds(settings.enabledModels.gemini || [], 'gemini'),
           openai: deduplicateModelIds(settings.enabledModels.openai || [], 'openai'),
-          ollama: deduplicateModelIds(settings.enabledModels.ollama || [], 'ollama'),
-          anthropic: deduplicateModelIds(settings.enabledModels.anthropic || [], 'anthropic')
+          ollama: deduplicateModelIds(settings.enabledModels.ollama || [], 'ollama')
         };
       } else {
         // Default: all models enabled
         enabledModels = {
           gemini: [],
           openai: [],
-          ollama: [],
-          anthropic: []
+          ollama: []
         };
       }
 
@@ -37882,8 +37604,6 @@ Example structure:
       if (ollamaShowLocalModelsToggle) ollamaShowLocalModelsToggle.checked = ollamaShowLocalModelsInAssistantMenu !== false;
       populateOllamaModelSelect(DEFAULT_OLLAMA_MODELS, ollamaModel);
       migrateOllamaModelIfGemmaHiddenFromMenu();
-      anthropicApiKeyInput.value = anthropicApiKey;
-      populateAnthropicModelSelect(DEFAULT_ANTHROPIC_MODELS, anthropicModel);
       cssFormatSelect.value = cssFormat;
       figmaPersonalTokenInput.value = figmaPersonalToken;
       quiverApiKeyInput.value = quiverApiKey;
@@ -37891,7 +37611,7 @@ Example structure:
       pixabayApiKeyInput.value = pixabayApiKey;
       pexelsApiKeyInput.value = pexelsApiKey;
       selectionSizeLimitSelect.value = savedSizeLimit.toString();
-      applyTheme(settings?.lightMode === true);
+      applyTheme(settings?.lightMode);
       applySettingsLocale(currentSettingsLocale);
       syncQuickSettingsMenusFromForm();
 
@@ -37905,11 +37625,9 @@ Example structure:
       const geminiModels = getAvailableModels('gemini');
       const openaiModels = getAvailableModels('openai');
       const ollamaModels = getAvailableModels('ollama');
-      const anthropicModels = getAvailableModels('anthropic');
       populateModelChecklist('gemini', geminiModels.length > 0 ? geminiModels : DEFAULT_GEMINI_MODELS, enabledModels.gemini);
       populateModelChecklist('openai', openaiModels, enabledModels.openai);
       populateModelChecklist('ollama', ollamaModels, enabledModels.ollama);
-      populateModelChecklist('anthropic', anthropicModels, enabledModels.anthropic);
 
       updateProviderSettingsVisibility();
       suppressSettingsDirty = false;
@@ -37944,8 +37662,6 @@ Example structure:
         ollamaApiKey,
         ollamaModel,
         ollamaShowLocalModelsInAssistantMenu,
-        anthropicApiKey,
-        anthropicModel,
         cssFormat,
         quiverApiKey,
         selectionSizeLimit: savedSizeLimit,
@@ -37983,17 +37699,6 @@ Example structure:
       }).then(() => {
         refreshSettingsBaselineFromForm();
         if (selectedProvider === 'ollama') {
-          populateChatModelDropdown();
-        }
-      }).catch(() => { });
-
-      refreshAnthropicModelList({
-        apiKey: anthropicApiKey,
-        preferredModel: anthropicModel,
-        silent: true
-      }).then(() => {
-        refreshSettingsBaselineFromForm();
-        if (selectedProvider === 'anthropic') {
           populateChatModelDropdown();
         }
       }).catch(() => { });
@@ -38088,8 +37793,7 @@ Example structure:
       enabledModels = {
         gemini: deduplicateModelIds(getEnabledModels('gemini'), 'gemini'),
         openai: deduplicateModelIds(getEnabledModels('openai'), 'openai'),
-        ollama: deduplicateModelIds(getEnabledModels('ollama'), 'ollama'),
-        anthropic: deduplicateModelIds(getEnabledModels('anthropic'), 'anthropic')
+        ollama: deduplicateModelIds(getEnabledModels('ollama'), 'ollama')
       };
 
       const settings = {
@@ -38105,8 +37809,6 @@ Example structure:
         ollamaApiKey: ollamaApiKeyInput.value || '',
         ollamaModel: ollamaModelSelect.value || DEFAULT_OLLAMA_CHAT_MODEL,
         ollamaShowLocalModelsInAssistantMenu: ollamaShowLocalModelsToggle?.checked !== false,
-        anthropicApiKey: anthropicApiKeyInput.value || '',
-        anthropicModel: anthropicModelSelect.value || 'claude-sonnet-4-20250514',
         cssFormat: cssFormatSelect.value || 'classes',
         figmaPersonalToken: figmaPersonalTokenInput.value || '',
         quiverApiKey: quiverApiKeyInput.value || '',
@@ -38118,7 +37820,7 @@ Example structure:
         agentMaxTokens: parseInt(agentMaxTokensInput.value) || 65536,
         auditMaxTokens: parseInt(auditMaxTokensInput.value) || 16384,
         chatMaxTokens: parseInt(chatMaxTokensInput.value) || 16384,
-        lightMode: lightMode === true
+        lightMode: themePreference
       };
 
       parent.postMessage({
@@ -38143,8 +37845,6 @@ Example structure:
       ollamaModel = settings.ollamaModel || DEFAULT_OLLAMA_CHAT_MODEL;
       ollamaShowLocalModelsInAssistantMenu = settings.ollamaShowLocalModelsInAssistantMenu !== false;
       migrateOllamaModelIfGemmaHiddenFromMenu();
-      anthropicApiKey = settings.anthropicApiKey;
-      anthropicModel = settings.anthropicModel;
       cssFormat = settings.cssFormat;
       figmaPersonalToken = settings.figmaPersonalToken;
       quiverApiKey = settings.quiverApiKey;
@@ -38185,7 +37885,6 @@ Example structure:
 
     // Handle file info received from plugin
     function handleFileInfo(data) {
-      figmaFileInfo = data;
       if (data.currentPageId) {
         figmaCurrentPageId = data.currentPageId;
       }
@@ -38308,12 +38007,12 @@ Example structure:
             <div class="comment-header">
               <div class="comment-avatar">
                 ${comment.user.img_url
-            ? `<img src="${comment.user.img_url}" alt="${comment.user.handle}" onerror="this.style.display='none';this.parentNode.textContent='${comment.user.handle.substring(0, 1).toUpperCase()}'" />`
-            : comment.user.handle.substring(0, 1).toUpperCase()
+            ? `<img src="${escapeHtml(comment.user.img_url)}" alt="${escapeHtml(comment.user.handle)}" onerror="this.style.display='none';this.parentNode.textContent=${jsStringAttr(comment.user.handle.substring(0, 1).toUpperCase())}" />`
+            : escapeHtml(comment.user.handle.substring(0, 1).toUpperCase())
           }
               </div>
               <div class="comment-header-text">
-                <span class="comment-author person-link" onclick="event.stopPropagation(); togglePersonChip('${escapeHtml(comment.user.handle).replace(/'/g, "\\'")}', 'from')">${escapeHtml(comment.user.handle)}</span>
+                <span class="comment-author person-link" onclick="event.stopPropagation(); togglePersonChip(${jsStringAttr(comment.user.handle)}, 'from')">${escapeHtml(comment.user.handle)}</span>
                 ${comment.client_meta?.node_id ? `<span class="comment-attached-layer">on ${escapeHtml(cachedNodeNames[comment.client_meta.node_id] || '…')}</span>` : ''}
               </div>
             ${isResolved ? '<span style="font-size: 10px; color: var(--success); margin-left: 4px;">✓</span>' : ''}
@@ -38371,17 +38070,17 @@ Example structure:
                     <div class="comment-header">
                       <div class="comment-avatar">
                         ${reply.user.img_url
-              ? `<img src="${reply.user.img_url}" alt="${reply.user.handle}" onerror="this.style.display='none';this.parentNode.textContent='${reply.user.handle.substring(0, 1).toUpperCase()}'" />`
-              : reply.user.handle.substring(0, 1).toUpperCase()
+              ? `<img src="${escapeHtml(reply.user.img_url)}" alt="${escapeHtml(reply.user.handle)}" onerror="this.style.display='none';this.parentNode.textContent=${jsStringAttr(reply.user.handle.substring(0, 1).toUpperCase())}" />`
+              : escapeHtml(reply.user.handle.substring(0, 1).toUpperCase())
             }
                       </div>
-                              <span class="comment-author person-link" onclick="event.stopPropagation(); togglePersonChip('${escapeHtml(reply.user.handle).replace(/'/g, "\\'")}', 'from')">${escapeHtml(reply.user.handle)}</span>
+                              <span class="comment-author person-link" onclick="event.stopPropagation(); togglePersonChip(${jsStringAttr(reply.user.handle)}, 'from')">${escapeHtml(reply.user.handle)}</span>
                               <span class="comment-date">${formatCommentDate(reply.created_at)}</span>
                             </div>
                             <div class="comment-body">${highlightAndLinkify(reply.message, '')}</div>
                             <div class="comment-reply-actions">
                               <div class="comment-action-btn-group">
-                                <button class="comment-action-btn" onclick="toggleReplyItemInput('${comment.id}', '${reply.id}', '${escapeHtml(reply.user.handle).replace(/'/g, "\\'")}')">
+                                <button class="comment-action-btn" onclick="toggleReplyItemInput('${comment.id}', '${reply.id}', ${jsStringAttr(reply.user.handle)})">
                                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                     <path d="M3 10h10a8 8 0 0 1 8 8v4M3 10l6 6M3 10l6-6"/>
                                   </svg>
@@ -38441,22 +38140,6 @@ Example structure:
       return date.toLocaleDateString();
     }
 
-    // Escape HTML to prevent XSS
-    function escapeHtml(text) {
-      const div = document.createElement('div');
-      div.textContent = text;
-      return div.innerHTML;
-    }
-
-    /** Escape for double-quoted HTML attributes (textContent/innerHTML does not quote "). */
-    function escapeHtmlAttr(text) {
-      return String(text)
-        .replace(/&/g, '&amp;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;')
-        .replace(/</g, '&lt;');
-    }
-
     function getIntentContextListItemInnerHtml(info) {
       if (!info) return '';
       const manualBypass = info.forced ? t('settings.messages.commands.manualBypassSuffix') : '';
@@ -38500,7 +38183,7 @@ Example structure:
               <span class="cmd-name">: ${escapeHtml(t('settings.messages.commands.planName'))}</span>
             </div>
           </div>
-          <div class="cmd-change-row cmd-ui-outline">${outlineBody}</div>
+          <div class="cmd-change-row cmd-ui-outline">${escapeHtml(outlineBody)}</div>
         `;
     }
 
@@ -38881,6 +38564,7 @@ Example structure:
       chatStatusHeader.classList.remove('settings-loading');
 
       if (isAiOffModeEnabled()) {
+        document.body.classList.remove('ai-needs-setup');
         chatStatusHeader.classList.add('hidden');
         selectionInfo.classList.remove('hidden');
         settingsCheckBadge.classList.add('show');
@@ -38899,7 +38583,23 @@ Example structure:
         selectionInfo.classList.add('hidden');
         settingsCheckBadge.classList.remove('show');
       }
+      document.body.classList.toggle('ai-needs-setup', !hasApiKey);
     }
+
+    chatMessages.addEventListener('click', (e) => {
+      const button = e.target instanceof Element ? e.target.closest('[data-first-run]') : null;
+      if (!button) return;
+      if (button.dataset.firstRun === 'tools') {
+        keylessActionsOnly = true;
+        openCommandsDrawer();
+        return;
+      }
+      openSettingsModalFromButton();
+      selectSettingsCategory('ai');
+      const keyInput = Array.from(document.querySelectorAll('#category-ai input[type="password"]'))
+        .find((input) => input.offsetParent !== null);
+      (keyInput || providerSelect).focus();
+    });
 
     // Chat history sidebar toggle
     sidebarToggleBtn.addEventListener('click', toggleSidebar);
@@ -38923,7 +38623,7 @@ Example structure:
     // Settings modal open/close
     function attemptCloseSettingsModal() {
       if (settingsDirty) {
-        const shouldClose = confirm('You have unsaved changes. Discard and close?');
+        const shouldClose = confirm(localizeStatusMessage('You have unsaved changes. Discard and close?'));
         if (!shouldClose) return;
         restoreSettingsFormFromSaved();
       }
@@ -38934,22 +38634,32 @@ Example structure:
     const settingsMenuItems = document.querySelectorAll('.settings-menu-item');
     const categoryPanels = document.querySelectorAll('.settings-category-panel');
 
-    settingsMenuItems.forEach(item => {
-      item.addEventListener('click', () => {
-        const targetCategory = item.getAttribute('data-category');
+    function selectSettingsCategory(category) {
+      settingsMenuItems.forEach((item) => {
+        const isActive = item.dataset.category === category;
+        item.classList.toggle('active', isActive);
+        item.setAttribute('aria-selected', String(isActive));
+        item.tabIndex = isActive ? 0 : -1;
+      });
+      categoryPanels.forEach((panel) => {
+        panel.classList.toggle('active', panel.id === `category-${category}`);
+      });
+    }
 
-        // Update menu items
-        settingsMenuItems.forEach(mi => mi.classList.remove('active'));
-        item.classList.add('active');
-
-        // Update panels
-        categoryPanels.forEach(panel => {
-          if (panel.id === `category-${targetCategory}`) {
-            panel.classList.add('active');
-          } else {
-            panel.classList.remove('active');
-          }
-        });
+    settingsMenuItems.forEach((item, index) => {
+      item.addEventListener('click', () => selectSettingsCategory(item.dataset.category));
+      item.addEventListener('keydown', (e) => {
+        const last = settingsMenuItems.length - 1;
+        const next = {
+          ArrowDown: index === last ? 0 : index + 1,
+          ArrowUp: index === 0 ? last : index - 1,
+          Home: 0,
+          End: last
+        }[e.key];
+        if (next === undefined) return;
+        e.preventDefault();
+        selectSettingsCategory(settingsMenuItems[next].dataset.category);
+        settingsMenuItems[next].focus();
       });
     });
 
@@ -38994,16 +38704,11 @@ Example structure:
       toggle.addEventListener('change', () => applyQuickAiToggleChange(toggle.checked));
     }
 
-    function applyQuickThemeChange(isLight) {
-      if (lightMode === isLight) return;
-      applyTheme(isLight);
+    function applyQuickThemeChange(value) {
+      applyTheme(value === 'system' ? null : value === 'light');
       saveSettings();
     }
 
-    function bindQuickLightModeToggle(toggle) {
-      if (!toggle) return;
-      toggle.addEventListener('change', () => applyQuickThemeChange(toggle.checked));
-    }
 
     function bindQuickUiScaleSlider(slider, options = {}) {
       if (!slider) return;
@@ -39050,8 +38755,13 @@ Example structure:
     bindQuickLanguageSelect(drawerLanguageSelect);
     bindQuickAiToggle(headerAiEnabledToggle);
     bindQuickAiToggle(drawerAiEnabledToggle);
-    bindQuickLightModeToggle(headerLightModeToggle);
-    bindQuickLightModeToggle(drawerLightModeToggle);
+    themeSelects.forEach((select) => {
+      select.addEventListener('change', () => applyQuickThemeChange(select.value));
+    });
+    applyTheme(themePreference);
+    new MutationObserver(() => {
+      if (themePreference === null && lightMode !== isFigmaThemeLight()) applyTheme(null);
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
     bindQuickUiScaleSlider(headerUiScaleInput, { freezeHeaderMenuWhileDragging: true });
     bindQuickUiScaleSlider(drawerUiScaleInput);
 
@@ -39200,14 +38910,6 @@ Example structure:
       chatTitleHeader.classList.toggle('hidden', nextTitle.length === 0);
     }
 
-    // Get current chat title (from archive or generate from first message)
-    function getCurrentChatTitle() {
-      if (currentChatId) {
-        const chat = chatArchives.find(c => c.id === currentChatId);
-        if (chat) return chat.title;
-      }
-      return getFirstUserMessage();
-    }
 
     function getChatArchiveSearchText(chat) {
       if (!Array.isArray(chat?.chatHistory)) return '';
@@ -39359,7 +39061,8 @@ Example structure:
       const clonedMessages = chatMessages.cloneNode(true);
       const titleHeader = clonedMessages.querySelector('.chat-title-header');
       if (titleHeader) titleHeader.remove();
-      const messagesHtml = clonedMessages.innerHTML;
+      clonedMessages.querySelectorAll('#thinkingIndicator, .agent-review-card').forEach((el) => el.remove());
+      const messagesHtml = sanitizeHtml(clonedMessages.innerHTML);
       const now = Date.now();
 
       if (currentChatId) {
@@ -39452,25 +39155,6 @@ Example structure:
           if (response.ok) {
             const data = await response.json();
             generatedTitle = data.choices?.[0]?.message?.content?.trim();
-          }
-        } else if (selectedProvider === 'anthropic') {
-          const response = await fetch('https://api.anthropic.com/v1/messages', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-api-key': apiKey,
-              'anthropic-version': '2023-06-01',
-              'anthropic-dangerous-direct-browser-access': 'true'
-            },
-            body: JSON.stringify({
-              model: 'claude-3-haiku-20240307',
-              max_tokens: 20,
-              messages: [{ role: 'user', content: prompt }]
-            })
-          });
-          if (response.ok) {
-            const data = await response.json();
-            generatedTitle = data.content?.[0]?.text?.trim();
           }
         }
 
@@ -39585,6 +39269,7 @@ Example structure:
         isFirstTurnInChat = true;
       }
 
+      stopAiRun();
       // Reset ask-back state when switching chats
       pendingAskBackContext = null;
       if (chatInput) chatInput.dataset.askBackActive = 'false';
@@ -39595,14 +39280,16 @@ Example structure:
       // Save current chat before loading another (if it has content and exists in archives)
       const currentUserMessages = chatHistory.filter(msg => msg.role === 'user');
       const currentChatExists = currentChatId && chatArchives.some(c => c.id === currentChatId);
-      if (currentUserMessages.length > 0 && currentChatId !== chatId && currentChatExists) {
+      if (currentUserMessages.length > 0 && currentChatId !== chatId && (!currentChatId || currentChatExists)) {
         await saveCurrentChat();
       }
+      chatSession++;
 
       // Load the archived chat
       currentChatId = chat.id;
       chatHistory = [...chat.chatHistory];
-      chatMessages.innerHTML = chat.messagesHtml;
+      // Archives saved by older versions may contain unescaped layer names or comment text.
+      chatMessages.innerHTML = sanitizeHtml(chat.messagesHtml);
       removeLegacyInChatTitleHeader();
 
       // Remove any initial-message from archived HTML (legacy archives may have it)
@@ -39631,6 +39318,8 @@ Example structure:
 
       // If we deleted the current chat, reset state completely
       if (currentChatId === chatId) {
+        stopAiRun();
+        chatSession++;
         currentChatId = null;
         // Also clear chatHistory to prevent resurrection on next load
         chatHistory = [];
@@ -39660,6 +39349,8 @@ Example structure:
 
       // If we deleted the current chat, reset state completely
       if (currentChatId && chatIdsToDelete.includes(currentChatId)) {
+        stopAiRun();
+        chatSession++;
         currentChatId = null;
         // Also clear chatHistory to prevent resurrection on next load
         chatHistory = [];
@@ -39688,7 +39379,7 @@ Example structure:
         chat.updatedAt = Date.now();
 
         // Persist to storage
-        parent.postMessage({ pluginMessage: { type: 'save-chat-archives', archives: chatArchives } }, '*');
+        parent.postMessage({ pluginMessage: { type: 'save-chat-archives', archives: getCleanArchivesForStorage(chatArchives) } }, '*');
 
         // Update UI
         renderChatHistoryList();
@@ -39700,6 +39391,7 @@ Example structure:
 
     // Start a new chat
     async function startNewChat() {
+      stopAiRun();
       // Cancel any active edit mode before switching chats
       cancelActiveEditMode();
 
@@ -39712,6 +39404,7 @@ Example structure:
       if (currentUserMessages.length > 0) {
         await saveCurrentChat();
       }
+      chatSession++;
 
       // Reset state
       currentChatId = null;
@@ -39809,7 +39502,7 @@ Example structure:
         deleteBtn.title = t('settings.historySidebar.deleteGroupTitle');
         deleteBtn.addEventListener('click', (e) => {
           e.stopPropagation();
-          if (confirm(`Are you sure you want to delete all ${chats.length} chats from ${getDateGroupLabel(chats[0].updatedAt || chats[0].createdAt)}?`)) {
+          if (confirm(localizeStatusMessage(`Are you sure you want to delete all ${chats.length} chats from ${getDateGroupLabel(chats[0].updatedAt || chats[0].createdAt)}?`))) {
             deleteAllChatsInGroup(dateKey);
           }
         });
@@ -39939,11 +39632,16 @@ Example structure:
     // ========== End Chat Archive Functions ==========
 
     // Show toast
+    function localizeStatusMessage(message) {
+      return localizeMessage(message, currentSettingsLocale, localizeActionString);
+    }
+
     function showToast(message, type = 'success') {
       clearToastTimer();
 
-      currentToastCopyText = String(message ?? '');
-      toastMessage.textContent = message;
+      const text = localizeStatusMessage(message);
+      currentToastCopyText = text;
+      toastMessage.textContent = text;
       toast.className = 'toast ' + type;
 
       // Update icon based on type
@@ -39966,6 +39664,7 @@ Example structure:
     let lastExecutionMessageDiv = null;
 
     // Add message to chat
+    // Items are plain text. Use labelHtml / detailsHtml only for markup built from escaped values.
     function attachExecutionDetails(messageDiv, statusText, items) {
       if (!messageDiv || !items || items.length === 0) return;
 
@@ -39981,7 +39680,7 @@ Example structure:
       details.open = true; // Open by default for errors/details
 
       const summary = document.createElement('summary');
-      summary.innerHTML = `<svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg><span>${statusText}</span>`;
+      summary.innerHTML = `<svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg><span>${escapeHtml(statusText)}</span>`;
       details.appendChild(summary);
 
       const list = document.createElement('ul');
@@ -40021,16 +39720,15 @@ Example structure:
         let innerHTML = `<div class="cmd-main-row">
           <div class="status-dot ${statusClass}"></div>
           <div class="cmd-info">
-            <span class="cmd-action">${item.label}</span>
-            <span class="cmd-name${item.multiline ? ' multiline' : ''}">${item.value ? ': ' + item.value : ''}</span>
+            <span class="cmd-action">${item.labelHtml || escapeHtml(item.label)}</span>
+            <span class="cmd-name${item.multiline ? ' multiline' : ''}">${item.value ? ': ' + escapeHtml(item.value) : ''}</span>
           </div>
         </div>`;
 
-        if (item.details) {
-          const isObj = typeof item.details === 'object';
-          const detailsContent = isObj
+        if (item.detailsHtml || item.details) {
+          const detailsContent = item.detailsHtml || escapeHtml(typeof item.details === 'object'
             ? JSON.stringify(item.details, null, 2)
-            : String(item.details);
+            : item.details);
 
           innerHTML += `<div class="cmd-change-row cmd-details-box">${detailsContent}</div>`;
         }
@@ -40352,6 +40050,7 @@ Example structure:
             const result = await loadPreviewForOption(opt, textPrimaryColor);
             if (result && result.preview) {
               img.src = result.preview;
+              img.classList.toggle('icon-colored', !!result.colored);
               img.dataset.loaded = 'true';
               if (result.svg) {
                 card.dataset.svg = result.svg;
@@ -40585,7 +40284,11 @@ Example structure:
       }
     }
 
-    async function submitAskBackFeedback(feedback, contextOverride = null) {
+    function submitAskBackFeedback(feedback, contextOverride = null) {
+      return runExclusiveAiTask((signal) => submitAskBackInRun(signal, feedback, contextOverride));
+    }
+
+    async function submitAskBackInRun(signal, feedback, contextOverride) {
       const context = contextOverride || pendingAskBackContext;
       if (!context) return;
       const base = (feedback || '').trim();
@@ -40603,7 +40306,6 @@ Example structure:
         chatHistory.push({ role: 'user', parts: [{ text: finalMessage }] });
 
         showThinkingIndicator('Processing...');
-        setSendButtonMode(true);
 
         pendingAskBackContext = null;
         chatInput.dataset.askBackActive = 'false';
@@ -40617,8 +40319,6 @@ Example structure:
             } : null
           });
         } catch (error) {
-          removeThinkingIndicator();
-          setSendButtonMode(false);
           if (error.name !== 'AbortError') {
             showToast('Failed to process selection: ' + error.message, 'error');
           }
@@ -40648,6 +40348,7 @@ Example structure:
           // Silent fail - allow audit mode without selection
         }
 
+        throwIfStopped(signal);
         let promptForMessage = finalMessage || 'Please review this design';
         if (isFallback) {
           promptForMessage += "\n\n(Note: Selection was too large for metadata, so I'm using an image snapshot instead.)";
@@ -40693,6 +40394,7 @@ Example structure:
         // ignore optional selection failures in ask mode
       }
 
+      throwIfStopped(signal);
       let promptForMessage = finalMessage;
       if (isFallback) {
         promptForMessage += "\n\n(Note: Selection was too large for metadata, so I'm using an image snapshot instead.)";
@@ -40733,20 +40435,14 @@ Example structure:
 
       // Add thinking indicator (we'll manually handle this since we're appending to an existing message)
       showThinkingIndicator('Continuing response...');
-      setSendButtonMode(true);
-      isAIThinking = true;
+      const signal = beginAiRun();
 
       const apiKey = getCurrentApiKey();
       if (!isAiProviderReady()) {
         showToast('Please configure your API key in Settings', 'error');
-        removeThinkingIndicator();
-        setSendButtonMode(false);
-        isAIThinking = false;
+        endAiRun(signal);
         return;
       }
-
-      currentAbortController = new AbortController();
-      const signal = currentAbortController.signal;
 
       try {
         let aiResponse;
@@ -40762,9 +40458,6 @@ Example structure:
             case 'ollama':
               aiResponse = await sendToOpenAIAgent(continuePrompt, systemPrompt, apiKey, signal);
               break;
-            case 'anthropic':
-              aiResponse = await sendToAnthropicAgent(continuePrompt, systemPrompt, apiKey, signal);
-              break;
             default:
               throw new Error('Unknown provider');
           }
@@ -40778,9 +40471,6 @@ Example structure:
             case 'openai':
             case 'ollama':
               aiResponse = await sendToOpenAIAudit(continuePrompt, systemPrompt, apiKey, signal);
-              break;
-            case 'anthropic':
-              aiResponse = await sendToAnthropicAudit(continuePrompt, systemPrompt, apiKey, signal);
               break;
             default:
               throw new Error('Unknown provider');
@@ -40802,14 +40492,12 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
             case 'ollama':
               aiResponse = await sendToOpenAI(continuePrompt, null, apiKey, signal, systemPrompt);
               break;
-            case 'anthropic':
-              aiResponse = await sendToAnthropic(continuePrompt, null, apiKey, signal, systemPrompt);
-              break;
             default:
               throw new Error('Unknown provider');
           }
         }
 
+        throwIfStopped(signal);
         removeThinkingIndicator();
         const { text: botMessage, wasTruncated } = aiResponse;
 
@@ -40861,15 +40549,13 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
         await autoSaveAfterResponse();
 
       } catch (error) {
-        removeThinkingIndicator();
         if (error.name !== 'AbortError') {
+          removeThinkingIndicator();
           console.error('Continue API error:', error);
           showToast('Failed to continue: ' + error.message, 'error');
         }
       } finally {
-        setSendButtonMode(false);
-        isAIThinking = false;
-        currentAbortController = null;
+        endAiRun(signal);
       }
     }
 
@@ -41042,7 +40728,7 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
 
       const isBoundary = (char) => NODE_REF_NORMALIZATION_BOUNDARIES.has(char);
       const isStrongBoundary = (char) => isBoundary(char) && !/\s/.test(char);
-      const nodeRefRegex = /\[([^\]]+)\]\{([^\}\n]+)\}/g;
+      const nodeRefRegex = /\[([^\]]+)\]\{([^}\n]+)\}/g;
       let normalized = '';
       let lastIndex = 0;
       let match;
@@ -41125,12 +40811,12 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
 
       return text.replace(/`([^`\n]+)`/g, (match, code) => {
         const normalizedCode = normalizeNodeRefMentions(code);
-        const nodeRefMatches = normalizedCode.match(/\[([^\]]+)\]\{([^\}\n]+)\}/g);
+        const nodeRefMatches = normalizedCode.match(/\[([^\]]+)\]\{([^}\n]+)\}/g);
         if (!nodeRefMatches || nodeRefMatches.length === 0) {
           return match;
         }
 
-        const remainder = normalizedCode.replace(/\[([^\]]+)\]\{([^\}\n]+)\}/g, '').trim();
+        const remainder = normalizedCode.replace(/\[([^\]]+)\]\{([^}\n]+)\}/g, '').trim();
         if (!remainder) {
           return normalizedCode;
         }
@@ -41197,7 +40883,7 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
       result = result.replace(/`([^`]+)`/g, (match, code) => {
         const index = inlineCodes.length;
         inlineCodes.push(
-          `<code class="inline-code-copyable" title="${escapeHtmlAttr(t('settings.messages.commands.clickToCopyInlineCode'))}">${escapeHtml(code)}</code>`
+          `<code class="inline-code-copyable" title="${escapeHtml(t('settings.messages.commands.clickToCopyInlineCode'))}">${escapeHtml(code)}</code>`
         );
         return `%%%INLINECODE${index}%%%`;
       });
@@ -41208,7 +40894,7 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
 
       // Extract node references [Name]{ID} before placeholders or links
       const nodeRefs = [];
-      result = result.replace(/\[([^\]]+)\]\{([^\}]+)\}/g, (match, name, id) => {
+      result = result.replace(/\[([^\]]+)\]\{([^}]+)\}/g, (match, name, id) => {
         const index = nodeRefs.length;
         // The ID is kept for the technical attribute, but only the name is shown in the pill
         const escapedName = escapeHtml(name);
@@ -41222,14 +40908,16 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
       result = result.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (match, text, url) => {
         const index = mdLinks.length;
         const escapedText = escapeHtml(text);
-        const escapedUrl = escapeHtml(url);
-        mdLinks.push(`<a href="${escapedUrl}" target="_blank" rel="noopener" class="url-link">${escapedText}</a>`);
+        const href = safeLinkUrl(url);
+        mdLinks.push(href
+          ? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener" class="url-link">${escapedText}</a>`
+          : escapedText);
         return `%%%MDLINK${index}%%%`;
       });
 
       // Extract standalone URLs (before placeholders to prevent them from being captured)
       const standaloneUrls = [];
-      result = result.replace(/(^|[\s\(\[\{])(https?:\/\/[^\s\)\]\}\<\>\"\']+)/g, (match, prefix, url) => {
+      result = result.replace(/(^|[\s([{])(https?:\/\/[^\s)\]}<>"']+)/g, (match, prefix, url) => {
         const index = standaloneUrls.length;
         const escapedUrl = escapeHtml(url);
         standaloneUrls.push(`${prefix}<a href="${escapedUrl}" target="_blank" rel="noopener" class="url-link">${escapedUrl}</a>`);
@@ -41246,7 +40934,7 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
       });
 
       // Extract placeholders {contents} and [contents] before escaping/markdown
-      result = result.replace(/\{([^{}]+)\}|\[([^\[\]]+)\]/g, (match, braceContent, bracketContent) => {
+      result = result.replace(/\{([^{}]+)\}|\[([^[\]]+)\]/g, (match, braceContent, bracketContent) => {
         const index = placeholders.length;
         const content = braceContent || bracketContent;
         const type = braceContent ? 'brace' : 'bracket';
@@ -41314,7 +41002,7 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
         if (rows.length < 2) return rows.join('\n');
         // Check for delimiter row: | --- | --- |
         const delimiterRow = rows[1];
-        if (!/^\|[\s\-\|:]+\|$/.test(delimiterRow)) return rows.join('\n');
+        if (!/^\|[\s\-|:]+\|$/.test(delimiterRow)) return rows.join('\n');
 
         let html = '<div class="table-container"><table>';
         rows.forEach((row, index) => {
@@ -41388,7 +41076,7 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
 
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
-        const listMatch = line.match(/^([ \t]*)([\*\-]|\d+\.)\s+(.+)$/);
+        const listMatch = line.match(/^([ \t]*)([*-]|\d+\.)\s+(.+)$/);
 
         if (!listMatch) {
           closeAllLists();
@@ -42794,7 +42482,6 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
     function showSelectionToolbar() {
       const textarea = document.getElementById('codeEditorTextarea');
       const toolbar = document.getElementById('codeEditorSelectionToolbar');
-      const wrapper = document.getElementById('codeEditorWrapper');
 
       const start = textarea.selectionStart;
       const end = textarea.selectionEnd;
@@ -42843,8 +42530,6 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
       const toolbar = document.getElementById('codeEditorSelectionToolbar');
       const popup = document.getElementById('aiAssistantPopup');
 
-      const toolbarRect = toolbar.getBoundingClientRect();
-      const wrapperRect = document.getElementById('codeEditorWrapper').getBoundingClientRect();
 
       popup.style.top = (parseFloat(toolbar.style.top) + 36) + 'px';
       popup.style.left = toolbar.style.left;
@@ -43176,7 +42861,7 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
       let html = '';
 
       if (initialMessage) {
-        html = `<span class="thinking-status">${initialMessage}</span>`;
+        html = `<span class="thinking-status">${escapeHtml(initialMessage)}</span>`;
       } else {
         html = `
           <span class="thinking-dot"></span>
@@ -43257,7 +42942,7 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
         const hexRegex = /#([A-Fa-f0-9]{6}|[A-Fa-f0-9]{3})\b/gi;
         const colorNameRegex = new RegExp(`\\b(${CSS_COLOR_NAMES.join('|')})\\b`, 'gi');
         const rgbRegex = /rgba?\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*(?:,\s*[\d.]+\s*)?\)|RGB\s+\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}/gi;
-        const placeholderRegex = /\{([^{}]+)\}|\[([^\[\]]+)\]/g;
+        const placeholderRegex = /\{([^{}]+)\}|\[([^[\]]+)\]/g;
 
         const hexMatches = text.match(hexRegex) || [];
         const nameMatches = text.match(colorNameRegex) || [];
@@ -43352,7 +43037,7 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
                   pattern = orig.text.replace('#', '\\#');
                 } else {
                   // Escape regex special chars
-                  pattern = orig.text.replace(/[\(\)\[\]\{\}\+\*\?\.\^\|\$\\]/g, '\\$&');
+                  pattern = orig.text.replace(/[()[\]{}+*?.^|$\\]/g, '\\$&');
                   if (orig.type === 'NAME') pattern = `\\b${pattern}\\b`;
                 }
                 const regex = new RegExp(pattern, 'gi');
@@ -43421,10 +43106,149 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
       if (isLoading) {
         chatSendBtn.classList.add('loading');
         chatSendBtn.innerHTML = STOP_ICON;
+        chatSendBtn.setAttribute('aria-label', t('settings.a11y.stop'));
       } else {
         chatSendBtn.classList.remove('loading');
         chatSendBtn.innerHTML = SEND_ICON;
+        chatSendBtn.setAttribute('aria-label', t('settings.a11y.send'));
       }
+    }
+
+    // ---- AI runs ----
+    // One request runs at a time. A run starts with beginAiRun() and is identified by its abort
+    // signal. After any await, call throwIfStopped(signal) before touching chat or canvas: the
+    // user may have pressed Stop or opened another chat in the meantime.
+
+    /** Starts a run, or joins the one in progress when called from inside it. */
+    function beginAiRun() {
+      if (!currentAbortController) currentAbortController = new AbortController();
+      setSendButtonMode(true);
+      return currentAbortController.signal;
+    }
+
+    /** Ends the run. Does nothing if it was already stopped, so a late `finally` can't end a newer run. */
+    function endAiRun(signal) {
+      if (!currentAbortController || currentAbortController.signal !== signal) return;
+      currentAbortController = null;
+      removeThinkingIndicator();
+      setSendButtonMode(false);
+    }
+
+    /** Cancels the run: pending requests reject, and the canvas stops at the current command. */
+    function stopAiRun() {
+      if (!isAIThinking && !currentAbortController) return;
+      const controller = currentAbortController;
+      currentAbortController = null;
+      controller?.abort();
+      parent.postMessage({ pluginMessage: { type: 'cancel-execution' } }, '*');
+      removeThinkingIndicator();
+      setSendButtonMode(false);
+    }
+
+    /** After Stop, an unanswered message goes back into the input so it can be edited and resent. */
+    function restoreUnansweredMessageToInput() {
+      const messages = chatMessages.querySelectorAll('.message');
+      const lastMsg = messages[messages.length - 1];
+      if (!lastMsg || !lastMsg.classList.contains('user')) return;
+      if (lastMsg.dataset.isQuickAction !== 'true' && !chatInput.value.trim()) {
+        chatInput.value = lastUserMessage || lastMsg.dataset.content || '';
+        chatInput.style.height = 'auto';
+        chatInput.style.height = chatInput.scrollHeight + 'px';
+      }
+      lastMsg.remove();
+      if (chatHistory[chatHistory.length - 1]?.role === 'user') chatHistory.pop();
+    }
+
+    function throwIfStopped(signal) {
+      if (signal?.aborted) throw new DOMException('Stopped by user', 'AbortError');
+    }
+
+    /** Runs a task that must not overlap another request. */
+    async function runExclusiveAiTask(task) {
+      if (isAIThinking) {
+        showToast(t('settings.messages.run.busy'), 'warning');
+        return undefined;
+      }
+      const signal = beginAiRun();
+      try {
+        return await task(signal);
+      } catch (error) {
+        if (error.name !== 'AbortError') throw error;
+        return undefined;
+      } finally {
+        endAiRun(signal);
+      }
+    }
+
+    /** A chat message that names the actual problem instead of always blaming the API key. */
+    function describeAiError(error) {
+      const kind = classifyAiError(error);
+      const reason = t(`settings.messages.aiError.${kind}`, { provider: getProviderDisplayName(selectedProvider) });
+      const detail = String(error?.message || '').trim();
+      return detail ? `${reason}\n\n\`${detail.replace(/`/g, "'").slice(0, 400)}\`` : reason;
+    }
+
+    /**
+     * Shows what the agent wants to remove, or change outside the selection, and waits for a yes.
+     * Resolves true straight away when there is nothing to confirm.
+     */
+    function confirmAgentCommands(commands, knownNodes, signal) {
+      const { destructive, outside } = findCommandsToReview(commands, knownNodes);
+      if (destructive.length === 0 && outside.length === 0) return Promise.resolve(true);
+
+      return new Promise((resolve, reject) => {
+        const card = document.createElement('div');
+        card.className = 'agent-review-card';
+        card.setAttribute('role', 'group');
+        const addGroup = (titleText, items) => {
+          if (items.length === 0) return;
+          const title = document.createElement('div');
+          title.className = 'agent-review-title';
+          title.textContent = titleText;
+          const list = document.createElement('ul');
+          const maxItems = 8;
+          items.slice(0, maxItems).forEach(({ action, target }) => {
+            const li = document.createElement('li');
+            li.textContent = target ? `${action}: ${target}` : action;
+            list.appendChild(li);
+          });
+          if (items.length > maxItems) {
+            const li = document.createElement('li');
+            li.textContent = t('settings.messages.review.more', { count: items.length - maxItems });
+            list.appendChild(li);
+          }
+          card.append(title, list);
+        };
+        addGroup(t('settings.messages.review.destructive', { count: destructive.length }), destructive);
+        addGroup(t('settings.messages.review.outside', { count: outside.length }), outside);
+
+        const actions = document.createElement('div');
+        actions.className = 'agent-review-actions';
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'agent-review-btn';
+        cancelBtn.textContent = t('settings.messages.review.cancel');
+        const runBtn = document.createElement('button');
+        runBtn.type = 'button';
+        runBtn.className = 'agent-review-btn agent-review-btn--primary';
+        runBtn.textContent = t('settings.messages.review.run', { count: commands.length });
+        actions.append(cancelBtn, runBtn);
+        card.appendChild(actions);
+
+        const finish = (settle) => {
+          signal?.removeEventListener('abort', onAbort);
+          card.remove();
+          settle();
+        };
+        const onAbort = () => finish(() => reject(new DOMException('Stopped by user', 'AbortError')));
+        signal?.addEventListener('abort', onAbort);
+        cancelBtn.onclick = () => finish(() => resolve(false));
+        runBtn.onclick = () => finish(() => resolve(true));
+
+        chatMessages.appendChild(card);
+        scrollChatToShowElement(card, 64);
+        cancelBtn.focus();
+      });
     }
 
     const CHAT_IMAGE_MISSING_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5Z"/><path d="m8.5 15.5 2.5-2.5 1.8 1.8 2.2-2.2 2.5 2.5"/><circle cx="9" cy="9" r="1.2"/><path d="M12 18h0.01"/></svg>';
@@ -43591,7 +43415,7 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
       imagePreviewModal.classList.remove('show');
     }
 
-    // Send message to AI (supports Gemini, OpenAI, Anthropic)
+    // Send message to AI (supports Gemini, OpenAI, Ollama)
     async function sendToAI(message, images = null, selectionData = null, codeTexts = []) {
       if (!guardAiAction('Ask mode')) {
         return;
@@ -43607,13 +43431,10 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
         return;
       }
 
-      // Create abort controller for this request
-      currentAbortController = new AbortController();
-      const signal = currentAbortController.signal;
+      const signal = beginAiRun();
 
       // Show thinking indicator
       showThinkingIndicator('Thinking...');
-      setSendButtonMode(true);
 
       // Store selection data for continuation or ask-back
       lastUsedSelectionData = selectionData;
@@ -43646,12 +43467,10 @@ ${JSON.stringify(selectionData, null, 2)}`;
           case 'ollama':
             aiResponse = await sendToOpenAI(message, images, apiKey, signal, systemPrompt, codeTexts);
             break;
-          case 'anthropic':
-            aiResponse = await sendToAnthropic(message, images, apiKey, signal, systemPrompt, codeTexts);
-            break;
           default:
             throw new Error('Unknown provider');
         }
+        throwIfStopped(signal);
 
         removeThinkingIndicator();
         const { text: botMessage, wasTruncated } = aiResponse;
@@ -43668,27 +43487,29 @@ ${JSON.stringify(selectionData, null, 2)}`;
         await autoSaveAfterResponse();
 
       } catch (error) {
-        removeThinkingIndicator();
         if (error.name === 'AbortError') {
           // User cancelled - don't show error
           return;
         }
+        removeThinkingIndicator();
         console.error('API error:', error);
         showToast('Failed to get response: ' + error.message, 'error');
-        addMessage('bot', 'Sorry, I encountered an error. Please check your API key and try again.');
+        addMessage('bot', describeAiError(error));
       } finally {
-        setSendButtonMode(false);
-        currentAbortController = null;
+        endAiRun(signal);
       }
     }
 
     // Auto-save chat after AI response
     async function autoSaveAfterResponse() {
       const isNewChat = !currentChatId;
+      const session = chatSession;
 
       // Generate title for new chats
       if (isNewChat) {
         const generatedTitle = await generateChatTitle();
+        // Another chat was opened while the title was being written; that switch already saved this one.
+        if (session !== chatSession) return;
         await saveCurrentChat(generatedTitle);
         // Update the in-chat title header with the generated title
         if (generatedTitle) {
@@ -43743,8 +43564,7 @@ ${JSON.stringify(selectionData, null, 2)}`;
       });
 
       if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.error?.message || 'Gemini API request failed');
+        throw createAiHttpError(response, await response.json().catch(() => null), 'Gemini API request failed');
       }
 
       const data = await response.json();
@@ -43827,8 +43647,7 @@ ${JSON.stringify(selectionData, null, 2)}`;
       });
 
       if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.error?.message || 'OpenAI API request failed');
+        throw createAiHttpError(response, await response.json().catch(() => null), 'OpenAI API request failed');
       }
 
       const data = await response.json();
@@ -43875,8 +43694,7 @@ ${JSON.stringify(selectionData, null, 2)}`;
       });
 
       if (!response.ok) {
-        const error = await response.json().catch(() => ({}));
-        throw new Error(error.error?.message || `Image edit API failed with status ${response.status}`);
+        throw createAiHttpError(response, await response.json().catch(() => null), 'Image edit API failed');
       }
 
       const data = await response.json();
@@ -43922,69 +43740,6 @@ ${JSON.stringify(selectionData, null, 2)}`;
       return { text: botMessage, wasTruncated: false, generatedImage: imageBase64 };
     }
 
-    // Send to Anthropic Claude
-    async function sendToAnthropic(message, images, apiKey, signal, systemPrompt = PLUGIN_SYSTEM_PROMPT, codeTexts = []) {
-      const messages = chatHistory.map(msg => ({
-        role: msg.role === 'model' ? 'assistant' : msg.role,
-        content: msg.parts.map(p => p.text || '').join('')
-      }));
-
-      // Build new message content
-      const content = [];
-      if (images && images.length > 0) {
-        for (const img of images) {
-          let base64Data, mimeType = 'image/png';
-          if (typeof img === 'string' && img.startsWith('data:')) {
-            base64Data = img.split(',')[1];
-            mimeType = img.split(',')[0].split(':')[1].split(';')[0] || 'image/png';
-          } else {
-            base64Data = arrayBufferToBase64(img.data);
-          }
-          content.push({
-            type: 'image',
-            source: {
-              type: 'base64',
-              media_type: mimeType,
-              data: base64Data
-            }
-          });
-        }
-      }
-      content.push({ type: 'text', text: buildUserTextWithCodeAttachments(message || 'What can you tell me about these images?', codeTexts) });
-
-      messages.push({ role: 'user', content });
-      chatHistory.push({ role: 'user', parts: createUserHistoryParts(message || 'What can you tell me about these images?', [], codeTexts) });
-
-      const response = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': apiKey,
-          'anthropic-version': '2023-06-01',
-          'anthropic-dangerous-direct-browser-access': 'true'
-        },
-        body: JSON.stringify({
-          model: anthropicModel,
-          max_tokens: 4096,
-          system: systemPrompt,
-          messages
-        }),
-        signal
-      });
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.error?.message || 'Anthropic API request failed');
-      }
-
-      const data = await response.json();
-      const botMessage = data.content[0].text;
-      const stopReason = data.stop_reason;
-
-      chatHistory.push({ role: 'model', parts: [{ text: botMessage }] });
-      return { text: botMessage, wasTruncated: stopReason === 'max_tokens' };
-    }
-
     // Convert array buffer to base64
     function arrayBufferToBase64(buffer) {
       let binary = '';
@@ -44011,13 +43766,10 @@ ${JSON.stringify(selectionData, null, 2)}`;
         return;
       }
 
-      // Create abort controller for this request
-      currentAbortController = new AbortController();
-      const signal = currentAbortController.signal;
+      const signal = beginAiRun();
 
       // Show thinking indicator
       showThinkingIndicator('Thinking...');
-      setSendButtonMode(true);
 
       // Store selection data for continuation or ask-back
       lastUsedSelectionData = selectionData;
@@ -44042,12 +43794,10 @@ ${JSON.stringify(selectionData, null, 2)}`;
           case 'ollama':
             agentResponse = await sendToOpenAIAgent(message, systemPrompt, apiKey, signal, imageData, codeTexts);
             break;
-          case 'anthropic':
-            agentResponse = await sendToAnthropicAgent(message, systemPrompt, apiKey, signal, imageData, codeTexts);
-            break;
           default:
             throw new Error('Unknown provider');
         }
+        throwIfStopped(signal);
 
         const { text: botMessage, wasTruncated } = agentResponse;
 
@@ -44081,7 +43831,15 @@ ${JSON.stringify(selectionData, null, 2)}`;
         const safeCommands = sanitizeAgentCommands(parsed.commands || [], metadata);
 
         if (safeCommands.length > 0) {
+          const approved = await confirmAgentCommands(safeCommands, indexKnownNodes(selectionData, flattenedData), signal);
           removeThinkingIndicator();
+          if (!approved) {
+            const declined = [parsed.message, t('settings.messages.review.declined')].filter(Boolean).join('\n\n');
+            addMessage('bot', declined, null, null, wasTruncated);
+            chatHistory.push({ role: 'model', parts: [{ text: declined }] });
+            await autoSaveAfterResponse();
+            return;
+          }
           // Show AI message first
           finalDisplayedMessage = parsed.message || t('settings.messages.commands.executingDefault');
           lastExecutionMessageDiv = addMessage('bot', finalDisplayedMessage, null, null, wasTruncated);
@@ -44098,6 +43856,7 @@ ${JSON.stringify(selectionData, null, 2)}`;
             }
           }
           await executeCommands(safeCommands, metadata);
+          throwIfStopped(signal);
         } else if (parsed.commands && parsed.commands.length > 0) {
           removeThinkingIndicator();
           // Commands were present but were dropped (e.g., unsafe SVG)
@@ -44133,25 +43892,26 @@ ${JSON.stringify(selectionData, null, 2)}`;
         await autoSaveAfterResponse();
 
       } catch (error) {
-        removeThinkingIndicator();
         if (error.name === 'AbortError') {
           // User cancelled - don't show error
           return;
         }
+        removeThinkingIndicator();
         console.error('Agent API error:', error);
         showToast('Failed to get response: ' + error.message, 'error');
         if (error.message.includes('Timeout executing commands')) {
           addMessage('bot', 'Execution timed out due to a large number of commands. Some elements may not have been created correctly.');
         } else {
-          addMessage('bot', 'Sorry, I encountered an error. Please check your API key and try again.');
+          addMessage('bot', describeAiError(error));
         }
       } finally {
-        _pendingPersonaResponseCapture = false;
-        _pendingContextVarsCombinations = null;
-        setSendButtonMode(false);
-        currentAbortController = null;
-        lastUsedContextInfo = null;
-        lastUsedUIOutline = null;
+        if (!signal.aborted) {
+          _pendingPersonaResponseCapture = false;
+          _pendingContextVarsCombinations = null;
+          lastUsedContextInfo = null;
+          lastUsedUIOutline = null;
+        }
+        endAiRun(signal);
       }
     }
 
@@ -44254,8 +44014,7 @@ ${JSON.stringify(selectionData, null, 2)}`;
       });
 
       if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.error?.message || 'Gemini API request failed');
+        throw createAiHttpError(response, await response.json().catch(() => null), 'Gemini API request failed');
       }
 
       const data = await response.json();
@@ -44363,8 +44122,7 @@ ${JSON.stringify(selectionData, null, 2)}`;
       });
 
       if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.error?.message || 'OpenAI API request failed');
+        throw createAiHttpError(response, await response.json().catch(() => null), 'OpenAI API request failed');
       }
 
       const data = await response.json();
@@ -44412,8 +44170,7 @@ ${JSON.stringify(selectionData, null, 2)}`;
       });
 
       if (!response.ok) {
-        const error = await response.json().catch(() => ({}));
-        throw new Error(error.error?.message || `Image edit API failed with status ${response.status}`);
+        throw createAiHttpError(response, await response.json().catch(() => null), 'Image edit API failed');
       }
 
       const data = await response.json();
@@ -44456,76 +44213,6 @@ ${JSON.stringify(selectionData, null, 2)}`;
       }
 
       return { text: textResponse, wasTruncated: false, generatedImage: imageBase64 };
-    }
-
-    // Anthropic Agent request
-    async function sendToAnthropicAgent(message, systemPrompt, apiKey, signal, imageData = null, codeTexts = []) {
-      // Build messages array with chat history
-      const messages = [];
-
-      // Add chat history (convert from Gemini format to Anthropic format)
-      for (const msg of chatHistory) {
-        const role = msg.role === 'model' ? 'assistant' : msg.role;
-        const content = msg.parts.map(p => p.text || '').join('');
-        messages.push({ role, content });
-      }
-
-      // Build current message content
-      const content = [];
-      if (imageData) {
-        // imageData can be an array of data URLs or a single data URL
-        const images = Array.isArray(imageData) ? imageData : [imageData];
-
-        for (const img of images) {
-          try {
-            const base64Data = img.split(',')[1];
-            const mimeType = img.split(',')[0].split(':')[1].split(';')[0] || 'image/png';
-
-            content.push({
-              type: 'image',
-              source: {
-                type: 'base64',
-                media_type: mimeType,
-                data: base64Data
-              }
-            });
-          } catch (e) {
-            console.error('Failed to parse image data for Anthropic:', e);
-          }
-        }
-      }
-      content.push({ type: 'text', text: buildUserTextWithCodeAttachments(message, codeTexts) });
-
-      messages.push({ role: 'user', content });
-
-      const response = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': apiKey,
-          'anthropic-version': '2023-06-01',
-          'anthropic-dangerous-direct-browser-access': 'true'
-        },
-        body: JSON.stringify({
-          model: anthropicModel,
-          max_tokens: agentMaxTokens,
-          system: systemPrompt,
-          messages: messages
-        }),
-        signal
-      });
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.error?.message || 'Anthropic API request failed');
-      }
-
-      const data = await response.json();
-      const text = data.content[0].text;
-      const stopReason = data.stop_reason;
-
-      // Return both text and truncation status
-      return { text, wasTruncated: stopReason === 'max_tokens' };
     }
 
     // ============================================
@@ -44694,13 +44381,10 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
         return;
       }
 
-      // Create abort controller for this request
-      currentAbortController = new AbortController();
-      const signal = currentAbortController.signal;
+      const signal = beginAiRun();
 
       // Show thinking indicator
       showThinkingIndicator('Analyzing...');
-      setSendButtonMode(true);
 
       // Store selection data for continuation or ask-back
       lastUsedSelectionData = selectionData;
@@ -44726,12 +44410,10 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
           case 'ollama':
             auditResponse = await sendToOpenAIAudit(message, systemPrompt, apiKey, signal, imageData, codeTexts);
             break;
-          case 'anthropic':
-            auditResponse = await sendToAnthropicAudit(message, systemPrompt, apiKey, signal, imageData, codeTexts);
-            break;
           default:
             throw new Error('Unknown provider');
         }
+        throwIfStopped(signal);
 
         removeThinkingIndicator();
         let { text: botMessage, wasTruncated } = auditResponse;
@@ -44747,6 +44429,7 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
               if (Array.isArray(comments)) {
                 showToast(`Posting ${comments.length} comments...`, 'info');
                 for (const item of comments) {
+                  throwIfStopped(signal);
                   if (item.comment) { // node_id is optional (defaults to null in postFigmaComment)
                     await postFigmaComment(item.comment, item.node_id);
                     postedCount++;
@@ -44786,6 +44469,7 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
               }
             }
           } catch (e) {
+            if (e.name === 'AbortError') throw e;
             console.warn('Failed to parse audit comments JSON:', e);
             // Fallback: just show the raw response
           }
@@ -44804,23 +44488,29 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
         await autoSaveAfterResponse();
 
       } catch (error) {
-        removeThinkingIndicator();
         if (error.name === 'AbortError') {
           // User cancelled - don't show error
           return;
         }
+        removeThinkingIndicator();
         console.error('Audit API error:', error);
         showToast('Failed to get response: ' + error.message, 'error');
-        addMessage('bot', 'Sorry, I encountered an error. Please check your API key and try again.');
+        addMessage('bot', describeAiError(error));
       } finally {
-        setSendButtonMode(false);
-        currentAbortController = null;
+        endAiRun(signal);
       }
+    }
+
+    function getDefaultAuditRequest() {
+      return {
+        ja: '選択した要素のUI/UXレビューを行ってください。',
+        'zh-CN': '请对所选元素进行 UI/UX 评审。'
+      }[currentSettingsLocale] || 'Please review the UI/UX of the selected elements.';
     }
 
     // Gemini Audit request
     async function sendToGeminiAudit(message, systemPrompt, apiKey, signal, imageData = null, codeTexts = []) {
-      const userMessage = message || 'この選択された要素のUI/UXレビューを行ってください。';
+      const userMessage = message || getDefaultAuditRequest();
       const parts = [];
 
       // Add image if provided
@@ -44840,7 +44530,7 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
         }
       }
 
-      parts.push({ text: systemPrompt + '\n\n【ユーザーからのリクエスト】\n' + userMessage });
+      parts.push({ text: systemPrompt + '\n\n[User request]\n' + userMessage });
       codeTexts.forEach(text => parts.push({ text }));
 
       // Build contents array with chat history
@@ -44857,8 +44547,7 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
       });
 
       if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.error?.message || 'Gemini API request failed');
+        throw createAiHttpError(response, await response.json().catch(() => null), 'Gemini API request failed');
       }
 
       const data = await response.json();
@@ -44870,7 +44559,7 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
 
     // OpenAI / Ollama Audit request
     async function sendToOpenAIAudit(message, systemPrompt, apiKey, signal, imageData = null, codeTexts = []) {
-      const userMessage = message || 'この選択された要素のUI/UXレビューを行ってください。';
+      const userMessage = message || getDefaultAuditRequest();
 
       const hasImages = !!imageData;
       const primaryModel = getOpenAICompatChatModelId();
@@ -44927,8 +44616,7 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
       });
 
       if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.error?.message || 'OpenAI API request failed');
+        throw createAiHttpError(response, await response.json().catch(() => null), 'OpenAI API request failed');
       }
 
       const data = await response.json();
@@ -44936,72 +44624,6 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
       const finishReason = data.choices[0].finish_reason;
 
       return { text: botMessage, wasTruncated: finishReason === 'length' };
-    }
-
-    // Anthropic Audit request
-    async function sendToAnthropicAudit(message, systemPrompt, apiKey, signal, imageData = null, codeTexts = []) {
-      const userMessage = message || 'この選択された要素のUI/UXレビューを行ってください。';
-
-      // Build messages array with chat history
-      const messages = [];
-
-      // Add chat history (convert from Gemini format to Anthropic format)
-      for (const msg of chatHistory) {
-        const role = msg.role === 'model' ? 'assistant' : msg.role;
-        const content = msg.parts.map(p => p.text || '').join('');
-        messages.push({ role, content });
-      }
-
-      // Build current message content
-      const content = [];
-      if (imageData) {
-        try {
-          const base64Data = imageData.split(',')[1];
-          const mimeType = imageData.split(',')[0].split(':')[1].split(';')[0] || 'image/png';
-
-          content.push({
-            type: 'image',
-            source: {
-              type: 'base64',
-              media_type: mimeType,
-              data: base64Data
-            }
-          });
-        } catch (e) {
-          console.error('Failed to parse image data for Anthropic audit:', e);
-        }
-      }
-      content.push({ type: 'text', text: buildUserTextWithCodeAttachments(userMessage, codeTexts) });
-
-      messages.push({ role: 'user', content });
-
-      const response = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': apiKey,
-          'anthropic-version': '2023-06-01',
-          'anthropic-dangerous-direct-browser-access': 'true'
-        },
-        body: JSON.stringify({
-          model: anthropicModel,
-          max_tokens: auditMaxTokens,
-          system: systemPrompt,
-          messages: messages
-        }),
-        signal
-      });
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.error?.message || 'Anthropic API request failed');
-      }
-
-      const data = await response.json();
-      const botMessage = data.content[0].text;
-      const stopReason = data.stop_reason;
-
-      return { text: botMessage, wasTruncated: stopReason === 'max_tokens' };
     }
 
     // ============================================
@@ -45092,6 +44714,7 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
     }
 
     async function executeCommandsUnlocked(commands, metadata = null) {
+      const runSignal = currentAbortController?.signal;
       commands = sanitizeGraphLayoutCommands(commands, metadata);
 
       // Pre-process createIconifyIcon commands
@@ -45117,6 +44740,8 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
           }
         }
       }
+
+      throwIfStopped(runSignal);
 
       // OPTIMIZATION: High-volume text operations fail-safe
       // If we are in "Direct UI Creation" (uiOutline present) or have a very large batch,
@@ -45200,9 +44825,11 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
       // Handle image generation commands after layout is ready
       if (imageGenCommands.length > 0) {
         for (const cmd of imageGenCommands) {
+          throwIfStopped(runSignal);
           try {
             await handleGenerateImageCommand(cmd, metadata);
           } catch (error) {
+            if (error.name === 'AbortError') throw error;
             console.error('Failed to generate image:', error);
             showToast(`Failed to generate image: ${error.message}`, 'error');
 
@@ -45361,6 +44988,7 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
 
       const variations = parseInt(imageVariations || '1');
 
+      const runSignal = currentAbortController?.signal;
       // Show thinking indicator
       showThinkingIndicator(`Generating ${variations > 1 ? variations + ' images' : 'image'}...`);
 
@@ -45476,6 +45104,7 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
 
               const response = await fetch('https://api.openai.com/v1/images/edits', {
                 method: 'POST',
+                signal: runSignal,
                 headers: { 'Authorization': `Bearer ${effectiveApiKey}` },
                 body: formData
               });
@@ -45497,11 +45126,10 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
               // Ensure dimensions used for Figma creation match the API size
               dimensions.width = dims.width;
               dimensions.height = dims.height;
-              if (typeof finalWidth !== 'undefined') finalWidth = dims.width;
-              if (typeof finalHeight !== 'undefined') finalHeight = dims.height;
 
               const response = await fetch('https://api.openai.com/v1/images/generations', {
                 method: 'POST',
+                signal: runSignal,
                 headers: {
                   'Content-Type': 'application/json',
                   'Authorization': `Bearer ${effectiveApiKey}`
@@ -45530,6 +45158,7 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
             const imagenModelName = selectedModel.replace(/^models\//i, '').replace(/^publishers\/google\/models\//i, '');
             const response = await fetch('https://generativelanguage.googleapis.com/v1beta/openai/images/generations', {
               method: 'POST',
+              signal: runSignal,
               headers: {
                 'Content-Type': 'application/json',
                 'Authorization': `Bearer ${effectiveApiKey}`
@@ -45570,6 +45199,7 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
             }
 
             const data = await requestGeminiImageGeneration(modelUrl, selectedModel, parts, {
+              signal: runSignal,
               aspectRatio: selectedRatio,
               imageSize: selectedRes
             });
@@ -45597,6 +45227,7 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
         // Run multiple requests in parallel to get variations
         const generationPromises = Array.from({ length: variations }, (_, i) => generateSingleImage(i));
         const generationResults = await Promise.all(generationPromises);
+        throwIfStopped(runSignal);
         base64ImageDatas = generationResults.map(r => r.image);
 
         removeThinkingIndicator();
@@ -45777,9 +45408,6 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
 
     // Add export data to staging instead of directly injecting text
     function addExportToInput(type, data) {
-      currentPreviewType = type;
-      currentPreviewData = data;
-
       if (type === 'PNG') {
         stageImages(data);
         chatInput.focus();
@@ -45813,16 +45441,12 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
     // Intent-Based Context System
     // ============================================
 
-    // Context lock state for intent-based pipeline
-    let activeContextLock = null;
     let pendingContextLockResolve = null;
-    let pendingContextLockReject = null;
 
     // Fast models for intent classification (cheaper/faster than user's selected model)
     const INTENT_FAST_MODELS = {
       gemini: DEFAULT_GEMINI_CHAT_MODEL,
-      openai: 'gpt-5-mini',
-      anthropic: 'claude-3-5-haiku-latest'
+      openai: 'gpt-5-mini'
     };
 
     // Token budget based on maxSelectionSize (user-configurable, default 200KB)
@@ -45840,7 +45464,6 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
     function captureContextLock() {
       return new Promise((resolve, reject) => {
         pendingContextLockResolve = resolve;
-        pendingContextLockReject = reject;
 
         // Request minimal metadata from plugin
         parent.postMessage({
@@ -45851,7 +45474,6 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
         setTimeout(() => {
           if (pendingContextLockResolve) {
             pendingContextLockResolve = null;
-            pendingContextLockReject = null;
             reject(new Error('Context lock timeout'));
           }
         }, 5000);
@@ -45935,8 +45557,6 @@ User's message: "${userMessage.replace(/"/g, '\\"').replace(/\n/g, '\\n')}"`;
         case 'openai':
         case 'ollama':
           return await callOpenAIForIntent(modelId, prompt, apiKey, signal);
-        case 'anthropic':
-          return await callAnthropicForIntent(modelId, prompt, apiKey, signal);
         default:
           throw new Error('Unknown provider for intent classification');
       }
@@ -45973,27 +45593,6 @@ User's message: "${userMessage.replace(/"/g, '\\"').replace(/\n/g, '\\n')}"`;
       if (!response.ok) throw new Error('OpenAI intent call failed');
       const data = await response.json();
       return data.choices?.[0]?.message?.content || '';
-    }
-
-    async function callAnthropicForIntent(modelId, prompt, apiKey, signal) {
-      const response = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': apiKey,
-          'anthropic-version': '2023-06-01',
-          'anthropic-dangerous-direct-browser-access': 'true'
-        },
-        body: JSON.stringify({
-          model: modelId,
-          max_tokens: 256,
-          messages: [{ role: 'user', content: prompt }]
-        }),
-        signal
-      });
-      if (!response.ok) throw new Error('Anthropic intent call failed');
-      const data = await response.json();
-      return data.content?.[0]?.text || '';
     }
 
     /**
@@ -46201,15 +45800,11 @@ User's message: "${userMessage.replace(/"/g, '\\"').replace(/\n/g, '\\n')}"`;
 
       const apiKey = getCurrentApiKey();
       if (!isAiProviderReady()) {
-        removeThinkingIndicator();
-        setSendButtonMode(false);
         showToast('Please configure your API key in Settings', 'error');
         return;
       }
 
-      // Create abort controller
-      currentAbortController = new AbortController();
-      const signal = currentAbortController.signal;
+      const signal = beginAiRun();
 
       try {
         // ============================================
@@ -46219,11 +45814,9 @@ User's message: "${userMessage.replace(/"/g, '\\"').replace(/\n/g, '\\n')}"`;
         let contextLock;
         try {
           contextLock = await captureContextLock();
-          activeContextLock = contextLock;
         } catch (lockError) {
           console.warn('Context lock failed, using current selection:', lockError.message);
           contextLock = null;
-          activeContextLock = null;
         }
 
         // ============================================
@@ -46282,6 +45875,8 @@ User's message: "${userMessage.replace(/"/g, '\\"').replace(/\n/g, '\\n')}"`;
           flattenedData = fallbackContext.flattenedData || [];
         }
 
+        throwIfStopped(signal);
+
         // Combine image metadata
         let allImageMetadata = [...imageMetadata];
         if (isFallback && fallbackImages) {
@@ -46305,13 +45900,9 @@ User's message: "${userMessage.replace(/"/g, '\\"').replace(/\n/g, '\\n')}"`;
           allImageMetadata.length > 0 ? { images: allImageMetadata } : null
         );
 
-        // Clear lock after execution
-        activeContextLock = null;
 
       } catch (error) {
-        removeThinkingIndicator();
-        setSendButtonMode(false);
-        activeContextLock = null;
+        endAiRun(signal);
         if (error.name !== 'AbortError') {
           throw error;
         }
@@ -46665,7 +46256,7 @@ AVAILABLE COMMANDS:
 - CONSTRAINTS: NO gradients, shadows, textures, masks, or filters. Transparent background.
 - STROKE/FILL: Consistent stroke width (default 2px for outlines, 1.5px for details). Use round linecaps/joins. Do NOT mix stroke and fill in one icon. Use currentColor for all colors.
 - OPTIMIZATION: viewBox="0 0 24 24", 2-8 shape elements max, 1-2px internal padding to avoid clipping.
-- Example: { "action":"createNodeFromSvg", "name":"Heart", "svg":"<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z\"/></svg>", "x":0, "y":0, "width":24, "height":24 }
+- Example: { "action":"createNodeFromSvg", "name":"Heart", "svg":"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>", "x":0, "y":0, "width":24, "height":24 }
 
 === STYLING & ASSETS ===
 - createPaintStyle: { "action": "createPaintStyle", "name": "Brand / Primary", "color": "#3B82F6" }
@@ -47119,9 +46710,9 @@ Based on the user's instruction, generate the appropriate commands to modify the
 	        const title = isDisabled ? getAiOffBlockedMessage(displayName || 'Quick action') : (displayDesc || displayName || action.name);
           const slashBadges = buildQuickActionBadges(action.task, { compact: true });
 	        return `
-	          <button class="slash-action-item ${isActive ? 'active' : ''}${disabledClass}" data-index="${idx}" data-ai-disabled="${isDisabled ? 'true' : 'false'}" title="${title}"${disabledAttrs}>
+	          <button class="slash-action-item ${isActive ? 'active' : ''}${disabledClass}" data-index="${idx}" data-ai-disabled="${isDisabled ? 'true' : 'false'}" title="${escapeHtml(title)}"${disabledAttrs}>
 	            <div class="slash-action-icon">${action.icon || defaultActionIcon}</div>
-	            <div class="slash-action-name">${displayName || action.name}</div>
+	            <div class="slash-action-name">${escapeHtml(displayName || action.name)}</div>
               <div class="slash-action-badges">${slashBadges}</div>
 	          </button>
 	        `;
@@ -47192,7 +46783,6 @@ Based on the user's instruction, generate the appropriate commands to modify the
     let imageRefItems = [];
     let imageRefSelectedIndex = -1;
     let imageRefVisible = false;
-    let lastImageRefQuery = '';
     let imageRefActiveInput = null;
 
     function getImageRefContext() {
@@ -47232,7 +46822,7 @@ Based on the user's instruction, generate the appropriate commands to modify the
         const isActive = idx === imageRefSelectedIndex;
         return `
           <button class="image-ref-item ${isActive ? 'active' : ''}" data-index="${idx}">
-            <img src="${item.thumbnail}" class="image-ref-thumbnail" />
+            <img src="${escapeHtml(item.thumbnail)}" alt="" class="image-ref-thumbnail" />
             <div class="image-ref-info">
               <div class="image-ref-name">${escapeHtml(item.name)}</div>
               <div class="image-ref-index">@Image ${item.index}</div>
@@ -47285,7 +46875,6 @@ Based on the user's instruction, generate the appropriate commands to modify the
       imageRefItems = items || [];
       imageRefSelectedIndex = imageRefItems.length ? 0 : -1;
       imageRefVisible = imageRefItems.length > 0;
-      lastImageRefQuery = query || '';
       imageRefActiveInput = input;
       renderImageRefMenu();
     }
@@ -47655,7 +47244,7 @@ Based on the user's instruction, generate the appropriate commands to modify the
       }
 
       // Detect language (simple heuristic: check for non-ASCII characters)
-      const hasNonAscii = /[^\x00-\x7F]/.test(text);
+      const hasNonAscii = /[\u0080-\uFFFF]/.test(text);
       const languageNote = hasNonAscii
         ? 'IMPORTANT: The user\'s text is in a non-English language. You MUST respond in the exact same language as the input text. Do not translate or convert to English.'
         : '';
@@ -47700,30 +47289,6 @@ Based on the user's instruction, generate the appropriate commands to modify the
             }
             const data = await response.json();
             improvedText = data.choices[0].message.content.trim();
-            break;
-          }
-          case 'anthropic': {
-            const response = await fetch('https://api.anthropic.com/v1/messages', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'x-api-key': apiKey,
-                'anthropic-version': '2023-06-01'
-              },
-              body: JSON.stringify({
-                model: anthropicModel,
-                max_tokens: 2048,
-                temperature: 0.7,
-                system: systemPrompt,
-                messages: [{ role: 'user', content: text }]
-              })
-            });
-            if (!response.ok) {
-              const error = await response.json();
-              throw new Error(error.error?.message || 'Anthropic API request failed');
-            }
-            const data = await response.json();
-            improvedText = data.content[0].text.trim();
             break;
           }
           default:
@@ -47869,6 +47434,17 @@ Based on the user's instruction, generate the appropriate commands to modify the
 
     // Send message function
     async function sendMessage() {
+      if (!chatInput.value.trim() && stagedAttachments.length === 0) return;
+      // Claims the run before the first await, so Enter and the Send button can't start a second request.
+      try {
+        await runExclusiveAiTask(sendMessageInRun);
+      } catch (error) {
+        console.error('Send failed:', error);
+        showToast(describeAiError(error), 'error');
+      }
+    }
+
+    async function sendMessageInRun(signal) {
       const message = chatInput.value.trim();
       const stagedImageAttachments = getStagedImageAttachments();
       const stagedCodeAttachments = getStagedCodeAttachments();
@@ -47920,7 +47496,7 @@ Based on the user's instruction, generate the appropriate commands to modify the
           // Get the Generate image action icon
           const actionIcon = actionIcons['Generate image'];
 
-          await handleGenerateImage(values, 'Generate image', actionIcon);
+          await handleGenerateImage(values, 'Generate image', actionIcon, true);
           return;
         }
       }
@@ -47933,22 +47509,15 @@ Based on the user's instruction, generate the appropriate commands to modify the
 
       // Show early indicator for selection reading
       showThinkingIndicator('Reading selection...');
-      setSendButtonMode(true);
 
       // Agent mode: Intent-based 4-step pipeline
       if (currentMode === 'agent') {
         try {
           const apiKey = getCurrentApiKey();
           if (!isAiProviderReady()) {
-            removeThinkingIndicator();
-            setSendButtonMode(false);
             showToast('Please configure your API key in Settings', 'error');
             return;
           }
-
-          // Create abort controller for intent classification
-          currentAbortController = new AbortController();
-          const signal = currentAbortController.signal;
 
           // ============================================
           // Step 0: Lock the context snapshot
@@ -47957,12 +47526,10 @@ Based on the user's instruction, generate the appropriate commands to modify the
           let contextLock;
           try {
             contextLock = await captureContextLock();
-            activeContextLock = contextLock;
           } catch (lockError) {
             console.warn('Context lock failed, using current selection:', lockError.message);
             // Fallback: proceed without lock (use current selection)
             contextLock = null;
-            activeContextLock = null;
           }
 
           // ============================================
@@ -47985,7 +47552,7 @@ Based on the user's instruction, generate the appropriate commands to modify the
           let commentsContext = '';
           if (isCommentRelatedQuery(finalMessage)) {
             updateThinkingIndicator(tu('actions.comments.loading'));
-            const commentsLoaded = await ensureCommentsLoaded();
+            await ensureCommentsLoaded();
             // We'll calculate the actual context string later when we have selectionData
           }
 
@@ -48125,6 +47692,7 @@ Based on the user's instruction, generate the appropriate commands to modify the
           // Reset the specific comment solving flag after prompt is assembled
           window.solvingCommentId = null;
 
+          throwIfStopped(signal);
           const previewAttachments = attachmentPreviewData.map(item => ({ ...item }));
           if (isFallback && fallbackImages) {
             fallbackImages.forEach((url, index) => {
@@ -48175,15 +47743,11 @@ Based on the user's instruction, generate the appropriate commands to modify the
             (imageMetadata.length > 0 || codeTextsToSend.length > 0) ? { images: imageMetadata, codeTexts: codeTextsToSend } : null
           );
 
-          // Clear lock after execution
-          activeContextLock = null;
+          throwIfStopped(signal);
           pendingAskBackContext = null;
           chatInput.dataset.askBackActive = 'false';
 
         } catch (error) {
-          removeThinkingIndicator();
-          setSendButtonMode(false);
-          activeContextLock = null;
           if (error.name !== 'AbortError') {
             showToast('Failed to get selection: ' + error.message, 'error');
           }
@@ -48236,6 +47800,7 @@ Based on the user's instruction, generate the appropriate commands to modify the
             promptForMessage += "\n\n(Note: Selection was too large for full metadata. I'm using a snapshot and a lightweight node index instead, so you can still refer to elements by name.)";
           }
 
+          throwIfStopped(signal);
           const previewAttachments = attachmentPreviewData.map(item => ({ ...item }));
           if (isFallback && fallbackImages) {
             fallbackImages.forEach((url, index) => {
@@ -48267,12 +47832,11 @@ Based on the user's instruction, generate the appropriate commands to modify the
             imageDataArray.length > 0 ? imageDataArray : null,
             codeTextsToSend
           );
+          throwIfStopped(signal);
           pendingAskBackContext = null;
           chatInput.dataset.askBackActive = 'false';
 
         } catch (error) {
-          removeThinkingIndicator();
-          setSendButtonMode(false);
           if (error.name !== 'AbortError') {
             showToast('Failed to get selection: ' + error.message, 'error');
           }
@@ -48321,6 +47885,7 @@ Based on the user's instruction, generate the appropriate commands to modify the
         promptForMessage += "\n\n(Note: Selection was too large for metadata, so I'm using an image snapshot instead.)";
       }
 
+      throwIfStopped(signal);
       const previewAttachments = attachmentPreviewData.map(item => ({ ...item }));
       if (isFallback && fallbackImages) {
         fallbackImages.forEach((url, index) => {
@@ -48343,6 +47908,7 @@ Based on the user's instruction, generate the appropriate commands to modify the
       chatInput.style.height = 'auto';
 
       await sendToAI(promptForMessage, imageDataArray.length > 0 ? imageDataArray : null, selectionData, codeTextsToSend);
+      throwIfStopped(signal);
       pendingAskBackContext = null;
       chatInput.dataset.askBackActive = 'false';
     }
@@ -48382,33 +47948,16 @@ Based on the user's instruction, generate the appropriate commands to modify the
     }
 
     // Event listeners
+    chatInput.addEventListener('input', () => {
+      // The prepared "solve this comment" request was thrown away.
+      if (!chatInput.value.trim()) window.solvingCommentId = null;
+    });
+
     chatSendBtn.addEventListener('click', () => {
       if (isAIThinking) {
-        // Stop the current request
-        if (currentAbortController) {
-          currentAbortController.abort();
-          currentAbortController = null;
-          // Also cancel any in-flight command execution in the plugin
-          parent.postMessage({ pluginMessage: { type: 'cancel-execution' } }, '*');
-        }
-        removeThinkingIndicator();
-        setSendButtonMode(false);
-        // Restore the last user message to input
-        if (lastUserMessage) {
-          chatInput.value = lastUserMessage;
-          chatInput.style.height = 'auto';
-          chatInput.style.height = chatInput.scrollHeight + 'px';
-        }
-        // Remove the last user message from chat
-        const messages = chatMessages.querySelectorAll('.message.user');
-        if (messages.length > 0) {
-          const lastMsg = messages[messages.length - 1];
-          lastMsg.remove();
-          // Also remove from chat history
-          if (chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === 'user') {
-            chatHistory.pop();
-          }
-        }
+        stopAiRun();
+        restoreUnansweredMessageToInput();
+        if (currentChatId) saveCurrentChat();
       } else if (!isLongPressActive) {
         sendMessage();
       }
@@ -48793,7 +48342,6 @@ Based on the user's instruction, generate the appropriate commands to modify the
     const customQuickActionInputAllowCustomOption = document.getElementById('customQuickActionInputAllowCustomOption');
     const customQuickActionInputOptions = document.getElementById('customQuickActionInputOptions');
     const customQuickActionSelectOnlyFields = document.getElementById('customQuickActionSelectOnlyFields');
-    const customQuickActionInputPlaceholderWrap = document.getElementById('customQuickActionInputPlaceholderWrap');
     const customQuickActionInputDefaultWrap = document.getElementById('customQuickActionInputDefaultWrap');
 
     let currentAddingFor = null; // 'tone', 'imagePreset', 'reStylePreset', 'renamePreset', or 'styleCategory'
@@ -49619,7 +49167,6 @@ Based on the user's instruction, generate the appropriate commands to modify the
     }
 
     async function handleAddOptionSubmit() {
-      const fieldKeyForSelect = currentAddingFor;
       const isEdit = !!editingOptionOriginalValue;
 
       if (currentAddingFor === 'tone') {
@@ -50208,10 +49755,6 @@ Based on the user's instruction, generate the appropriate commands to modify the
             testApiKey = ollamaApiKeyInput ? ollamaApiKeyInput.value : '';
             testModel = ollamaModelSelect ? ollamaModelSelect.value : ollamaModel;
             break;
-          case 'anthropic':
-            testApiKey = anthropicApiKeyInput.value;
-            testModel = anthropicModelSelect.value;
-            break;
         }
 
         if (provider === 'openai') {
@@ -50262,21 +49805,6 @@ Based on the user's instruction, generate the appropriate commands to modify the
                 max_tokens: 10
               })
             });
-          } else if (provider === 'anthropic') {
-            response = await fetch('https://api.anthropic.com/v1/messages', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'x-api-key': testApiKey,
-                'anthropic-version': '2023-06-01',
-                'anthropic-dangerous-direct-browser-access': 'true'
-              },
-              body: JSON.stringify({
-                model: testModel,
-                max_tokens: 10,
-                messages: [{ role: 'user', content: 'Hello' }]
-              })
-            });
           }
 
           if (response.ok) {
@@ -50315,9 +49843,6 @@ Based on the user's instruction, generate the appropriate commands to modify the
             } else if (provider === 'ollama') {
               ollamaApiKey = testApiKey || '';
               ollamaModel = testModel;
-            } else if (provider === 'anthropic') {
-              anthropicApiKey = testApiKey;
-              anthropicModel = testModel;
             }
 
             showToast(t('settings.messages.connectionSuccessful'));
@@ -50388,18 +49913,20 @@ Based on the user's instruction, generate the appropriate commands to modify the
           addExportToInput('TEXT', msg.data);
           break;
 
-        case 'vector-network':
+        case 'vector-network': {
           const vnJson = JSON.stringify(msg.vectorNetwork, null, 2);
           addMessage('bot', `Vector Network for node ${msg.nodeId}:\n\`\`\`json\n${vnJson}\n\`\`\``);
           // Also add to input at cursor position so the AI can "see" it in the next turn
           addExportToInput('VECTOR_NETWORK', vnJson);
           break;
+        }
 
-        case 'gradient-info':
+        case 'gradient-info': {
           const gradJson = JSON.stringify(msg.gradients, null, 2);
           addMessage('bot', `Gradient Info for node ${msg.nodeId}:\n\`\`\`json\n${gradJson}\n\`\`\``);
           addExportToInput('GRADIENT_INFO', gradJson);
           break;
+        }
 
         case 'design-system-extracted':
           handleDesignSystemExtracted(msg.data);
@@ -50511,6 +50038,14 @@ Based on the user's instruction, generate the appropriate commands to modify the
             updateStorageUsage();
           }
 
+          // The plugin was opened for one action; that wins over a drawer left open last time.
+          if (pendingLaunchActionName) {
+            const actionName = pendingLaunchActionName;
+            pendingLaunchActionName = null;
+            launchQuickActionFromCommand(actionName);
+            break;
+          }
+
           // Restore maximized prompt drawer if needed
           if (msg.data.maximizedPromptDrawerData) {
             openPromptDrawer(msg.data.maximizedPromptDrawerData).then(() => {
@@ -50524,7 +50059,6 @@ Based on the user's instruction, generate the appropriate commands to modify the
           if (msg.lastUsed) {
             mergeLastUsedQuickActions(msg.lastUsed);
           }
-          quickActionUsageLoadedFromPlugin = true;
           // Refresh slash suggestions if menu is open or no query yet
           if (slashMenuVisible || !lastSlashQuery) {
             handleSlashInput();
@@ -50613,7 +50147,6 @@ Based on the user's instruction, generate the appropriate commands to modify the
           if (pendingContextLockResolve) {
             pendingContextLockResolve(msg.data);
             pendingContextLockResolve = null;
-            pendingContextLockReject = null;
           }
           break;
 
@@ -50795,8 +50328,11 @@ Based on the user's instruction, generate the appropriate commands to modify the
         case 'local-google-translate-naming-result': {
           const gtnRenamed = Number(msg.renamed) || 0;
           const gtnSkipped = Number(msg.skipped) || 0;
-          const gtnTotal = Number(msg.total) || (gtnRenamed + gtnSkipped);
-          if (gtnRenamed > 0) {
+          const gtnFailed = Number(msg.failed) || 0;
+          const gtnTotal = Number(msg.total) || (gtnRenamed + gtnSkipped + gtnFailed);
+          if (gtnFailed > 0) {
+            showToast(`Translated ${gtnRenamed}/${gtnTotal} layer names, ${gtnFailed} failed.`, gtnRenamed > 0 ? 'warning' : 'error');
+          } else if (gtnRenamed > 0) {
             showToast(`Renamed ${gtnRenamed}/${gtnTotal} layer${gtnRenamed === 1 ? '' : 's'} (translated).`, 'success');
           } else {
             showToast(`No layer names needed translation${gtnTotal ? ` out of ${gtnTotal}` : ''}.`, 'info');
@@ -50821,7 +50357,11 @@ Based on the user's instruction, generate the appropriate commands to modify the
           showToast(`Received ${Array.isArray(msg.data) ? msg.data.length : 0} library components (not displayed)`, 'info');
           break;
 
-        case 'commands-executed':
+        case 'font-substituted':
+          showToast(t('settings.messages.fontSubstituted', { requested: msg.requested, used: msg.used }), 'warning');
+          break;
+
+        case 'commands-executed': {
           if (pendingCommandsResolve) {
             pendingCommandsResolve(msg);
             pendingCommandsResolve = null;
@@ -50854,6 +50394,11 @@ Based on the user's instruction, generate the appropriate commands to modify the
           } else if (msg.success === 0 && msg.failed === 0) {
             finalStatusText = t('settings.messages.commands.done');
           }
+          if (msg.skipped > 0) {
+            const skippedText = t('settings.messages.commands.skippedHidden', { count: msg.skipped });
+            finalStatusText = `${finalStatusText} ${skippedText}`;
+            if (!msg.success && !msg.failed) showToast(skippedText, 'warning');
+          }
 
           // Final update to progress tracking div
           if (lastExecutionMessageDiv) {
@@ -50868,7 +50413,7 @@ Based on the user's instruction, generate the appropriate commands to modify the
                 const details = document.createElement('details');
                 details.className = 'execution-details';
                 const summary = document.createElement('summary');
-                summary.innerHTML = `<svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg><span>${finalStatusText}</span>`;
+                summary.innerHTML = `<svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg><span>${escapeHtml(finalStatusText)}</span>`;
                 details.appendChild(summary);
 
                 const list = document.createElement('ul');
@@ -50918,18 +50463,18 @@ Based on the user's instruction, generate the appropriate commands to modify the
                   let innerHTML = `<div class="cmd-main-row">
                     <div class="status-dot ${statusClass}"></div>
                     <div class="cmd-info">
-                      <span class="cmd-action">${cmd.action}</span>
-                      <span class="cmd-name">${cmdName}</span>
+                      <span class="cmd-action">${escapeHtml(cmd.action)}</span>
+                      <span class="cmd-name">${escapeHtml(cmdName)}</span>
                     </div>
                     <span class="cmd-duration" title="${escapeHtml(t('settings.messages.commands.executionTimeTitle'))}">${durationText}</span>
                   </div>`;
 
                   if (cmd.before !== null && cmd.after !== null && cmd.before !== cmd.after) {
                     // Two-row layout for changes
-                    const beforeText = String(cmd.before);
-                    const afterText = String(cmd.after);
+                    const beforeText = escapeHtml(cmd.before);
+                    const afterText = escapeHtml(cmd.after);
 
-                    innerHTML += `</div><div class="cmd-change-row">
+                    innerHTML += `<div class="cmd-change-row">
                       <span class="change-value before" title="${beforeText}">${beforeText}</span>
                       <span class="change-arrow">→</span>
                       <span class="change-value after" title="${afterText}">${afterText}</span>
@@ -50937,7 +50482,7 @@ Based on the user's instruction, generate the appropriate commands to modify the
                   } else {
                     // Inline preview for simple actions
                     if (cmd.preview) {
-                      innerHTML += `<div class="cmd-preview-row"><span class="cmd-preview">${cmd.preview}</span></div>`;
+                      innerHTML += `<div class="cmd-preview-row"><span class="cmd-preview">${escapeHtml(cmd.preview)}</span></div>`;
                     }
                   }
 
@@ -50966,14 +50511,11 @@ Based on the user's instruction, generate the appropriate commands to modify the
                 }
                 statusEl.textContent = finalStatusText;
               }
-              // Update dataset content only if it's currently generic
-              if (!lastExecutionMessageDiv.dataset.originalContent) {
-                lastExecutionMessageDiv.dataset.originalContent = lastExecutionMessageDiv.dataset.content;
-              }
             }
           }
           lastExecutionMessageDiv = null;
           break;
+        }
 
         case 'remove-unused-component-properties-result':
           if (msg.removed && msg.removed.length > 0) {
@@ -51482,44 +51024,143 @@ Update the text content for all selected nodes accordingly.`;
       parent.postMessage({ pluginMessage: { type: 'save-prompt-history', history: promptHistory } }, '*');
     }
 
-    const inlineHandlerNames = Array.from(new Set([
-      ...chatInlineHandlerNames,
-      ...commentsInlineHandlerNames,
-      ...stickiesInlineHandlerNames,
-      ...historyInlineHandlerNames,
-      ...stylesInlineHandlerNames,
-      'switchComponentsScope',
-      'handleComponentsSearchInput',
-      'toggleComponentsBrowserDropdown',
-      'setComponentsSourceFilter',
-      'setComponentsGroupingMode',
-      'toggleComponentsIncludeNestedInstances',
-      'toggleComponentsIncludeHiddenInstances',
-      'navigateToComponentInventoryEntry',
-      'selectComponentInventoryEntryNodes',
-      'refreshComponentsInDrawer',
-      'loadComponentsFromCurrentSelection',
-      'reloadComponentsInventoryForNewSelection',
-    ]));
-
-    function exposeInlineHandlerBindings() {
-      const bindings = {};
-
-      // Module scripts do not automatically publish top-level functions on window.
-      // These bindings preserve existing inline `onclick`/`oninput` behavior without
-      // changing the current HTML contract.
-      inlineHandlerNames.forEach((name) => {
-        try {
-          bindings[name] = eval(name);
-        } catch (error) {
-          console.warn(`Skipping inline handler binding for ${name}`, error);
-        }
-      });
-
-      exposeGlobals(bindings);
-    }
-
-    exposeInlineHandlerBindings();
+    // Functions called from inline onclick/oninput attributes. Bundled code is not global, so each
+    // one has to be published on window by name. Add new inline handlers here.
+    exposeGlobals({
+      _renderContextVarsUI,
+      addDirectUIPage,
+      addTemplate,
+      autoExpandTextarea,
+      batchSummarizeSelected,
+      batchSummarizeSelectedStickies,
+      batchTogglePromptCommentHidden,
+      cancelMentionBlur,
+      clearPeopleFilter,
+      clearStickyAuthorFilter,
+      clearStylesCollectionFilter,
+      closeBatchInput,
+      closeCommentsQuickModal,
+      closePromptDrawer,
+      closeReplyTemplateManager,
+      copyCommentToChat,
+      copyStickyToChat,
+      deleteComment,
+      directUIPhase1Submit,
+      downloadCommentsAsCSV,
+      downloadStickiesAsCSV,
+      executeBatchAiReply,
+      executeBatchReply,
+      executeCurrentAiAction,
+      generateAIReplyInline,
+      generateAIReplyInlineQuick,
+      generateTodoListFromDrawer,
+      handleBatchReplyKeydown,
+      handleCommentAiBtnVisibility,
+      handleCommentItemClick,
+      handleCommentsFilter,
+      handleCommentsSearchCompositionEnd,
+      handleCommentsSearchCompositionStart,
+      handleCommentsSearchInput,
+      handleCommentsSort,
+      handleComponentsSearchInput,
+      handleDrawerReplyKeydown,
+      handleMentionBlur,
+      handleMentionInput,
+      handleQuickReplyKeydown,
+      handleReplyItemKeydown,
+      handleReplyItemKeypress,
+      handleReplyKeypress,
+      handleStickiesSearchCompositionEnd,
+      handleStickiesSearchCompositionStart,
+      handleStickiesSearchInput,
+      handleStickiesSort,
+      handleStickyItemClick,
+      handleStylesCategoryToggle,
+      handleStylesSearchCompositionEnd,
+      handleStylesSearchCompositionStart,
+      handleStylesSearchInput,
+      handleStylesSort,
+      handleStylesVariableTypeFilter,
+      hideCommentAiBtn,
+      loadComponentsFromCurrentSelection,
+      loadOutlineHistoryItem,
+      navigateToCommentNode,
+      navigateToComponentInventoryEntry,
+      navigateToStickyNode,
+      openReplyTemplateManager,
+      postDrawerReply,
+      postDrawerReplyItem,
+      postQuickReply,
+      postQuickReplyItem,
+      postReply,
+      postReplyItem,
+      refreshCommentsInDrawer,
+      refreshComponentsInDrawer,
+      refreshStickiesInDrawer,
+      reloadComponentsInventoryForNewSelection,
+      removeDirectUIPage,
+      removeTemplate,
+      renameDirectUIPage,
+      renderPersonaHistory,
+      renderPhase2History,
+      renderPhase2OutlineEditor,
+      rewriteCommentWithAI,
+      selectAllVisibleComments,
+      selectAllVisibleStickies,
+      selectComponentInventoryEntryNodes,
+      selectMention,
+      setComponentsGroupingMode,
+      setComponentsSourceFilter,
+      showAiAssistantDrawerPopup,
+      solveCommentWithAI,
+      startCommentAiTimer,
+      summarizeCommentsFromDrawer,
+      summarizeStickiesFromDrawer,
+      switchBatchActionTab,
+      switchCommentScope,
+      switchComponentsScope,
+      switchDirectUIPage,
+      switchPeopleFilterTab,
+      switchStickiesScope,
+      toggleAiActionMenu,
+      toggleBatchReplyInput,
+      toggleBatchReplyTemplatesDropdown,
+      toggleCommentMoreMenu,
+      toggleCommentSelection,
+      toggleCommentsDropdown,
+      toggleComponentsBrowserDropdown,
+      toggleComponentsIncludeHiddenInstances,
+      toggleComponentsIncludeNestedInstances,
+      toggleDrawerReplyInput,
+      toggleDrawerReplyItemInput,
+      toggleMultiSelect,
+      togglePeopleFilter,
+      togglePeopleIncludeReplies,
+      togglePersonChip,
+      togglePromptCommentBookmarked,
+      togglePromptCommentHidden,
+      toggleQuickReplyInput,
+      toggleQuickReplyItemInput,
+      toggleReplies,
+      toggleReplyInput,
+      toggleReplyItemInput,
+      toggleReplyItemTemplatesDropdown,
+      toggleReplyTemplatesDropdown,
+      toggleShowEmptyStickies,
+      toggleShowResolved,
+      toggleStickiesDropdown,
+      toggleStickyAuthorChip,
+      toggleStickyMoreMenu,
+      toggleStickyMultiSelect,
+      toggleStickyPeopleFilter,
+      toggleStickySelection,
+      toggleStylesCollectionFilter,
+      toggleStylesDropdown,
+      updateTemplate,
+      useBatchReplyTemplate,
+      useReplyItemTemplate,
+      useReplyTemplateDirect,
+    });
 
     const resizeHandle = byId('resizeHandle');
     let isResizing = false;
@@ -51562,3 +51203,38 @@ Update the text content for all selected nodes accordingly.`;
         type: 'reset-size'
       });
     });
+
+    // ── Quick actions launched from Figma's plugin menu / quick-action bar ──
+    // The plugin replies to our `ui-ready` ping with the action it was launched
+    // with. We replay the click the user would have made in the commands drawer so
+    // the action takes its normal path: AI-off checks, field hydration, usage
+    // tracking and prompt drawer all behave exactly as they do on a manual click.
+    function launchQuickActionFromCommand(actionName) {
+      if (!actionName) return;
+
+      openCommandsDrawer({ keepSelection: true });
+      renderDrawerContent(actionName);
+
+      // `data-action-name` carries the raw (English) task name, so this matches
+      // regardless of the UI language.
+      const match = Array.from(commandsContent.querySelectorAll('.command-item'))
+        .find((item) => item.dataset.actionName === actionName);
+
+      if (match) {
+        match.click();
+      } else {
+        renderDrawerContent('');
+        showToast(tu('actions.launch.unavailable', { name: localizeActionString(actionName) }), 'error');
+      }
+    }
+
+    window.addEventListener('message', (event) => {
+      const msg = event.data && event.data.pluginMessage;
+      if (!msg || msg.type !== 'launch-action') return;
+      // Opening an action needs the stored settings (AI-off mode, language, presets).
+      if (settingsLoaded) launchQuickActionFromCommand(msg.action);
+      else pendingLaunchActionName = msg.action;
+    });
+
+    // Tell the plugin the message router is live and ask for any launch command.
+    postPluginMessage({ type: 'ui-ready' });

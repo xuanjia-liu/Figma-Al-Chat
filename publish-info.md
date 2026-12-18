@@ -44,7 +44,7 @@ Use this file when filling in the plugin listing. Field labels below mirror the 
 
 **What you can do**
 
-- **Ask mode — chat and vision:** Ask design and UX questions, get feedback on layout, color, and typography, and analyze your selection (structure, styles, text). Paste or stage images and PNG snapshots for vision-capable models. Works with your own API keys for **Google Gemini**, **OpenAI**, and **Anthropic**, with model selection.
+- **Ask mode — chat and vision:** Ask design and UX questions, get feedback on layout, color, and typography, and analyze your selection (structure, styles, text). Paste or stage images and PNG snapshots for vision-capable models. Works with your own API keys for **Google Gemini** and **OpenAI**, with model selection.
 - **Agent mode:** Describe changes in natural language; the plugin can create and edit frames, text, auto layout, components, styles, variables, icons (including SVG), images, and more—including **FigJam** stickies and connectors.
 - **Audit mode:** Review selected UI for accessibility (e.g. contrast), spacing, consistency, and practical improvements.
 - **Export and context:** Export CSS (including Tailwind-oriented options), SVG, text, and snapshots to feed the model rich context from your file.
@@ -62,7 +62,7 @@ Use this file when filling in the plugin listing. Field labels below mirror the 
 
 **できること**
 
-- **Ask（チャット／ビジョン）:** デザイン・UX の質問、レイアウト・カラー・タイポのフィードバック、選択範囲（構造・スタイル・テキスト）の分析。画像やPNGの貼り付け・ステージングでビジョン対応モデルと連携。**Google Gemini**、**OpenAI**、**Anthropic** の API キー（ユーザー設定）とモデル選択に対応。
+- **Ask（チャット／ビジョン）:** デザイン・UX の質問、レイアウト・カラー・タイポのフィードバック、選択範囲（構造・スタイル・テキスト）の分析。画像やPNGの貼り付け・ステージングでビジョン対応モデルと連携。**Google Gemini**、**OpenAI** の API キー（ユーザー設定）とモデル選択に対応。
 - **Agent:** 自然言語で指示し、フレーム・テキスト・オートレイアウト・コンポーネント・スタイル・変数・アイコン（SVG 含む）・画像などの作成・編集。**FigJam** の付箋やコネクタにも対応。
 - **Audit:** 選択 UI のアクセシビリティ（コントラストなど）、余白、一貫性、改善提案のレビュー。
 - **エクスポートと文脈:** CSS（Tailwind 向けオプション含む）、SVG、テキスト、スナップショットの出力で、ファイルからリッチなコンテキストをモデルに渡せます。
@@ -80,7 +80,7 @@ Use this file when filling in the plugin listing. Field labels below mirror the 
 
 **你能做什么**
 
-- **Ask（对话 / 视觉）：** 设计、UX 问答；版式、色彩、字体反馈；分析当前选中内容（结构、样式、文字）。可粘贴或暂存图片与 PNG 截图，由支持视觉的模型理解。使用你自行配置的 **Google Gemini**、**OpenAI**、**Anthropic** API 密钥，并可选择模型。
+- **Ask（对话 / 视觉）：** 设计、UX 问答；版式、色彩、字体反馈；分析当前选中内容（结构、样式、文字）。可粘贴或暂存图片与 PNG 截图，由支持视觉的模型理解。使用你自行配置的 **Google Gemini**、**OpenAI** API 密钥，并可选择模型。
 - **Agent：** 用自然语言描述需求，插件可创建与编辑画板、文本、自动布局、组件、样式、变量、图标（含 SVG）、图片等，并支持 **FigJam** 便利贴与连接线。
 - **Audit：** 对选中界面做可访问性（如对比度）、间距、一致性等方面的检查与改进建议。
 - **导出与上下文：** 导出 CSS（含面向 Tailwind 的选项）、SVG、文本与截图，把文件中的信息更完整地交给模型。
@@ -229,7 +229,7 @@ Chat with AI inside Figma—get design help, analyze selections, and run canvas 
 ```
 Figma AI Chat brings large language models into Figma and FigJam so you can stay in context while you design.
 
-Ask mode: design/UX Q&A, feedback on layout/color/type, selection analysis, and vision on pasted or staged images. Use your API keys for Google Gemini, OpenAI, and Anthropic.
+Ask mode: design/UX Q&A, feedback on layout/color/type, selection analysis, and vision on pasted or staged images. Use your API keys for Google Gemini and OpenAI.
 
 Agent mode: natural-language creation and editing of frames, text, auto layout, components, styles, variables, SVG/icons, images, and FigJam stickies/connectors.
 
@@ -251,7 +251,7 @@ Figma内でAIとチャット。デザイン相談、選択の分析、キャン�
 ```
 Figma / FigJam 上で LLM を使い、デザイン中にその場で相談・実行できるプラグインです。
 
-Ask：デザイン・UX の質問、フィードバック、選択の分析、画像・PNG のビジョン解析。Gemini / OpenAI / Anthropic の API キーとモデル選択。
+Ask：デザイン・UX の質問、フィードバック、選択の分析、画像・PNG のビジョン解析。Gemini / OpenAI の API キーとモデル選択。
 
 Agent：自然言語でのフレーム・テキスト・オートレイアウト・コンポーネント・スタイル・変数・SVG・画像などの作成・編集、FigJam 対応。
 
@@ -271,7 +271,7 @@ Audit：選択 UI の a11y・余白・一貫性のレビュー。CSS/SVG/テキ�
 ```
 在 Figma 与 FigJam 中接入大语言模型，就地完成咨询与操作。
 
-Ask：设计/UX 问答、版式与视觉反馈、选中内容分析、图片与截图的视觉理解；支持 Gemini、OpenAI、Anthropic 的 API 密钥与模型选择。
+Ask：设计/UX 问答、版式与视觉反馈、选中内容分析、图片与截图的视觉理解；支持 Gemini、OpenAI 的 API 密钥与模型选择。
 
 Agent：用自然语言创建/编辑画板、文本、自动布局、组件、样式、变量、SVG/图标、图片等，并支持 FigJam。
 

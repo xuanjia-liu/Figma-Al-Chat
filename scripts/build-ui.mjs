@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { build } from 'esbuild';
+import { build, transform } from 'esbuild';
 
 const rootDir = process.cwd();
 const sourceHtmlPath = path.join(rootDir, 'ui.source.html');
@@ -19,7 +19,8 @@ const jsBundle = await build({
   target: ['chrome58'],
   write: false,
   charset: 'utf8',
-  logLevel: 'silent',
+  minify: true,
+  logLevel: 'warning',
   loader: { '.json': 'json' },
 });
 
@@ -37,16 +38,18 @@ if (!sourceHtml.includes('<script type="module" src="./ui/main.js"></script>')) 
   throw new Error('Expected ui.source.html to reference ./ui/main.js');
 }
 
+const { code: bundledCss } = await transform(sourceCss, { loader: 'css', minify: true, charset: 'utf8', logLevel: 'warning' });
+
 const builtHtml = sourceHtml
   .replace(
     '<link rel="stylesheet" href="./ui.css">',
-    () => `<style>\n${sourceCss}\n</style>`
+    () => `<style>\n${bundledCss}</style>`
   )
   .replace(
     '<script type="module" src="./ui/main.js"></script>',
-    () => `<script>\n${bundledJs}\n</script>`
+    () => `<script>\n${bundledJs}</script>`
   );
 
 await fs.writeFile(outputHtmlPath, builtHtml);
 
-console.log(`Built ${path.basename(outputHtmlPath)} from split UI sources.`);
+console.log(`Built ${path.basename(outputHtmlPath)} (${(builtHtml.length / 1024 / 1024).toFixed(1)} MB).`);

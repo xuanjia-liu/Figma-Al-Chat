@@ -1,3 +1,4 @@
+import { jsStringAttr } from '../../utils/html.js';
 function buildCommentThreads(figmaComments) {
   const threads = new Map();
   const topLevelComments = [];
@@ -125,17 +126,17 @@ export function createCommentsDrawerHelpers({
             <div class="comment-header">
               <div class="comment-avatar">
                 ${reply.user.img_url
-          ? `<img src="${reply.user.img_url}" alt="${reply.user.handle}" onerror="this.style.display='none';this.parentNode.textContent='${reply.user.handle.substring(0, 1).toUpperCase()}'" />`
-          : reply.user.handle.substring(0, 1).toUpperCase()
+          ? `<img src="${escapeHtml(reply.user.img_url)}" alt="${escapeHtml(reply.user.handle)}" onerror="this.style.display='none';this.parentNode.textContent=${jsStringAttr(reply.user.handle.substring(0, 1).toUpperCase())}" />`
+          : escapeHtml(reply.user.handle.substring(0, 1).toUpperCase())
         }
               </div>
-              <span class="comment-author person-link" onclick="event.stopPropagation(); togglePersonChip('${escapeHtml(reply.user.handle).replace(/'/g, "\\'")}', 'from')">${highlightSearchMatches(reply.user.handle, commentsSearchQuery)}</span>
+              <span class="comment-author person-link" onclick="event.stopPropagation(); togglePersonChip(${jsStringAttr(reply.user.handle)}, 'from')">${highlightSearchMatches(reply.user.handle, commentsSearchQuery)}</span>
               <span class="comment-date">${formatCommentDate(reply.created_at)}</span>
             </div>
             <div class="comment-body">${highlightAndLinkify(reply.message, commentsSearchQuery)}</div>
             <div class="comment-reply-actions">
               <div class="comment-action-btn-group">
-                <button class="comment-action-btn" onclick="toggleDrawerReplyItemInput('${comment.id}', '${reply.id}', '${escapeHtml(reply.user.handle).replace(/'/g, "\\'")}')">
+                <button class="comment-action-btn" onclick="toggleDrawerReplyItemInput('${comment.id}', '${reply.id}', ${jsStringAttr(reply.user.handle)})">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M3 10h10a8 8 0 0 1 8 8v4M3 10l6 6M3 10l6-6"/>
                   </svg>
@@ -187,12 +188,12 @@ export function createCommentsDrawerHelpers({
           <div class="comment-header">
             <div class="comment-avatar">
               ${comment.user.img_url
-          ? `<img src="${comment.user.img_url}" alt="${comment.user.handle}" onerror="this.style.display='none';this.parentNode.textContent='${comment.user.handle.substring(0, 1).toUpperCase()}'" />`
-          : comment.user.handle.substring(0, 1).toUpperCase()
+          ? `<img src="${escapeHtml(comment.user.img_url)}" alt="${escapeHtml(comment.user.handle)}" onerror="this.style.display='none';this.parentNode.textContent=${jsStringAttr(comment.user.handle.substring(0, 1).toUpperCase())}" />`
+          : escapeHtml(comment.user.handle.substring(0, 1).toUpperCase())
         }
             </div>
             <div class="comment-header-text">
-              <span class="comment-author person-link" onclick="event.stopPropagation(); togglePersonChip('${escapeHtml(comment.user.handle).replace(/'/g, "\\'")}', 'from')">${highlightSearchMatches(comment.user.handle, commentsSearchQuery)}</span>
+              <span class="comment-author person-link" onclick="event.stopPropagation(); togglePersonChip(${jsStringAttr(comment.user.handle)}, 'from')">${highlightSearchMatches(comment.user.handle, commentsSearchQuery)}</span>
             </div>
             ${isResolved ? '<span style="font-size: 10px; color: var(--success); margin-left: 4px;">✓</span>' : ''}
             ${replyCount > 0 ? `
@@ -219,12 +220,12 @@ export function createCommentsDrawerHelpers({
           <div class="comment-header">
             <div class="comment-avatar">
               ${comment.user.img_url
-        ? `<img src="${comment.user.img_url}" alt="${comment.user.handle}" onerror="this.style.display='none';this.parentNode.textContent='${comment.user.handle.substring(0, 1).toUpperCase()}'" />`
-        : comment.user.handle.substring(0, 1).toUpperCase()
+        ? `<img src="${escapeHtml(comment.user.img_url)}" alt="${escapeHtml(comment.user.handle)}" onerror="this.style.display='none';this.parentNode.textContent=${jsStringAttr(comment.user.handle.substring(0, 1).toUpperCase())}" />`
+        : escapeHtml(comment.user.handle.substring(0, 1).toUpperCase())
       }
             </div>
             <div class="comment-header-text">
-              <span class="comment-author person-link" onclick="event.stopPropagation(); togglePersonChip('${escapeHtml(comment.user.handle).replace(/'/g, "\\'")}', 'from')">${highlightSearchMatches(comment.user.handle, commentsSearchQuery)}</span>
+              <span class="comment-author person-link" onclick="event.stopPropagation(); togglePersonChip(${jsStringAttr(comment.user.handle)}, 'from')">${highlightSearchMatches(comment.user.handle, commentsSearchQuery)}</span>
             ${comment.client_meta?.node_id ? `<span class="comment-attached-layer">${escapeHtml(getAttachedLayerLabel(cachedNodeNames[comment.client_meta.node_id] || '…'))}</span>` : ''}
             </div>
             ${isResolved ? '<span style="font-size: 10px; color: var(--success); margin-left: 4px;">✓</span>' : ''}
@@ -605,11 +606,11 @@ export function createCommentsDrawerHelpers({
         </div>
         <div class="people-chips-container" id="peopleChipsFrom" style="${peopleFilterActiveTab === 'from' ? 'display: flex;' : 'display: none;'}">
           ${peopleList.filter(p => p.isAuthor).map(p => `
-            <button class="people-chip${selectedAuthorsFilter.has(p.name) ? ' selected' : ''}" data-name="${escapeHtml(p.name)}" data-filter="from" onclick="togglePersonChip('${escapeHtml(p.name).replace(/'/g, "\\'")}', 'from')">
+            <button class="people-chip${selectedAuthorsFilter.has(p.name) ? ' selected' : ''}" data-name="${escapeHtml(p.name)}" data-filter="from" onclick="togglePersonChip(${jsStringAttr(p.name)}, 'from')">
               <div class="people-chip-avatar-mini">
                 ${p.img_url
-          ? `<img src="${p.img_url}" alt="${p.name}" onerror="this.style.display='none';this.parentNode.textContent='${p.name.substring(0, 1).toUpperCase()}'" />`
-          : p.name.substring(0, 1).toUpperCase()
+          ? `<img src="${escapeHtml(p.img_url)}" alt="${escapeHtml(p.name)}" onerror="this.style.display='none';this.parentNode.textContent=${jsStringAttr(p.name.substring(0, 1).toUpperCase())}" />`
+          : escapeHtml(p.name.substring(0, 1).toUpperCase())
         }
               </div>
               ${escapeHtml(p.name)}
@@ -619,11 +620,11 @@ export function createCommentsDrawerHelpers({
         <div class="people-chips-container" id="peopleChipsMentions" style="${peopleFilterActiveTab === 'mentions' ? 'display: flex;' : 'display: none;'}">
           ${peopleList.filter(p => p.isMentioned).length > 0
         ? peopleList.filter(p => p.isMentioned).map(p => `
-              <button class="people-chip${selectedMentionsFilter.has(p.name) ? ' selected' : ''}" data-name="${escapeHtml(p.name)}" data-filter="mentions" onclick="togglePersonChip('${escapeHtml(p.name).replace(/'/g, "\\'")}', 'mentions')">
+              <button class="people-chip${selectedMentionsFilter.has(p.name) ? ' selected' : ''}" data-name="${escapeHtml(p.name)}" data-filter="mentions" onclick="togglePersonChip(${jsStringAttr(p.name)}, 'mentions')">
                 <div class="people-chip-avatar-mini">
                   ${p.img_url
-            ? `<img src="${p.img_url}" alt="${p.name}" onerror="this.style.display='none';this.parentNode.textContent='${p.name.substring(0, 1).toUpperCase()}'" />`
-            : p.name.substring(0, 1).toUpperCase()
+            ? `<img src="${escapeHtml(p.img_url)}" alt="${escapeHtml(p.name)}" onerror="this.style.display='none';this.parentNode.textContent=${jsStringAttr(p.name.substring(0, 1).toUpperCase())}" />`
+            : escapeHtml(p.name.substring(0, 1).toUpperCase())
           }
                 </div>
                 ${escapeHtml(p.name)}

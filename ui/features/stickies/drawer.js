@@ -1,3 +1,4 @@
+import { jsStringAttr } from '../../utils/html.js';
 function getStickyPreviewText(sticky) {
   const text = typeof sticky.text === 'string' ? sticky.text.trim() : '';
   return text || '';
@@ -92,7 +93,7 @@ export function createStickiesDrawerHelpers({
         <div class="comment-header">
           <div class="comment-avatar sticky-author-avatar">
             ${sticky.authorPhotoUrl
-              ? `<img src="${sticky.authorPhotoUrl}" alt="${escapeHtml(sticky.authorName || tu('actions.stickies.unknownAuthor'))}" onerror="this.style.display='none';this.parentNode.textContent='${escapeHtml(getInitial(sticky.authorName, tu))}'" />`
+              ? `<img src="${escapeHtml(sticky.authorPhotoUrl)}" alt="${escapeHtml(sticky.authorName || tu('actions.stickies.unknownAuthor'))}" onerror="this.style.display='none';this.parentNode.textContent=${jsStringAttr(getInitial(sticky.authorName, tu))}" />`
               : escapeHtml(getInitial(sticky.authorName, tu))}
           </div>
           <div class="comment-header-text">
@@ -108,7 +109,7 @@ export function createStickiesDrawerHelpers({
                 <div class="comment-header prompt-stamp-header">
                   <div class="comment-avatar">
                     ${stamp.author?.photoUrl
-                      ? `<img src="${stamp.author.photoUrl}" alt="${escapeHtml(stamp.author.name || tu('actions.stickies.unknownAuthor'))}" onerror="this.style.display='none';this.parentNode.textContent='${escapeHtml((stamp.author?.name || tu('actions.stickies.unknownAuthor')).substring(0, 1).toUpperCase())}'" />`
+                      ? `<img src="${escapeHtml(stamp.author.photoUrl)}" alt="${escapeHtml(stamp.author.name || tu('actions.stickies.unknownAuthor'))}" onerror="this.style.display='none';this.parentNode.textContent=${jsStringAttr((stamp.author?.name || tu('actions.stickies.unknownAuthor')).substring(0, 1).toUpperCase())}" />`
                       : escapeHtml((stamp.author?.name || tu('actions.stickies.unknownAuthor')).substring(0, 1).toUpperCase())}
                   </div>
                   <span class="comment-author">${escapeHtml(stamp.author?.name || tu('actions.stickies.unknownAuthor'))}</span>
@@ -274,7 +275,7 @@ export function createStickiesDrawerHelpers({
         </div>
         <div class="people-chips-container" style="display: flex;">
           ${authors.map((author) => `
-            <button class="people-chip${selectedStickyAuthorFilter.has(author) ? ' selected' : ''}" data-name="${escapeHtml(author)}" onclick="toggleStickyAuthorChip('${escapeHtml(author).replace(/'/g, "\\'")}')">
+            <button class="people-chip${selectedStickyAuthorFilter.has(author) ? ' selected' : ''}" data-name="${escapeHtml(author)}" onclick="toggleStickyAuthorChip(${jsStringAttr(author)})">
               ${escapeHtml(author)}
               <span class="tab-badge" style="display:inline-flex;">${authorCounts.get(author)}</span>
             </button>
