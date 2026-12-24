@@ -11,11 +11,18 @@ export function createAiHttpError(response, body, fallbackMessage) {
   return error;
 }
 
+/** Set by ai-replies.js on a reply that arrived but had no text in it. */
+const REPLY_KINDS = ['blocked', 'tokenLimit', 'empty'];
+
 /**
  * @returns one of 'auth' | 'quota' | 'model' | 'tooLong' | 'server' | 'network' | 'timeout'
- *   | 'badRequest' | 'unknown'
+ *   | 'badRequest' | 'blocked' | 'tokenLimit' | 'empty' | 'unknown'
  */
 export function classifyAiError(error) {
+  // The message of such an error is the provider's own wording (a refusal, a finish reason) and
+  // must not be matched against the patterns below.
+  if (error && REPLY_KINDS.includes(error.kind)) return error.kind;
+
   const status = Number(error && error.status) || 0;
   const message = String((error && error.message) || '').toLowerCase();
 

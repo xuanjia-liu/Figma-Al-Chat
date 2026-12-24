@@ -1,3 +1,5 @@
+import { formatCommentsAsQuotedData } from './context.js';
+
 export function createCommentsApi({
   COMMENTS_CACHE_TTL,
   getAuth,
@@ -146,31 +148,7 @@ export function createCommentsApi({
   }
 
   function buildCommentsContext(comments) {
-    if (!comments || comments.length === 0) {
-      return '';
-    }
-
-    let context = '\n\n=== FIGMA COMMENTS ON SELECTED ELEMENTS ===\n';
-    context += 'The following comments have been left on the selected elements. Please address them:\n\n';
-
-    comments.forEach((comment, index) => {
-      context += `COMMENT ${index + 1}:\n`;
-      context += `- Author: ${comment.author}\n`;
-      context += `- Message: "${comment.message}"\n`;
-      context += `- Node ID: ${comment.nodeId || 'N/A'}\n`;
-      if (comment.replies && comment.replies.length > 0) {
-        context += `- Replies:\n`;
-        comment.replies.forEach(reply => {
-          context += `  - ${reply.author}: "${reply.message}"\n`;
-        });
-      }
-      context += '\n';
-    });
-
-    context += 'Please analyze these comments and make the necessary changes to address the feedback.\n';
-    context += '=== END COMMENTS ===\n';
-
-    return context;
+    return formatCommentsAsQuotedData(comments);
   }
 
   return {

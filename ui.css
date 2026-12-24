@@ -8100,8 +8100,10 @@
       animation: wordFadeBlurIn 0.4s cubic-bezier(0.25, 0.46, 0.45, 0.94) forwards;
     }
 
+    /* Keep the spaces between animated words, and let lines wrap at them. With "pre" a fresh
+       reply could not wrap at any space, so its lines broke in the middle of words. */
     .animated-word.space {
-      white-space: pre;
+      white-space: pre-wrap;
     }
 
     /* Preserve block display for animated code blocks */

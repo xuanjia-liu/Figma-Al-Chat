@@ -1800,6 +1800,41 @@ function simulateOklchGradient(gradient: GradientPaint): GradientPaint {
   };
 }
 
+// Shift every stop of a gradient to the target hue, keeping lightness, chroma and alpha.
+function modifyGradientHue(gradient: GradientPaint, targetHue: number): GradientPaint {
+  const modifiedStops = gradient.gradientStops.map(stop => {
+    const oklch = rgbToOklch(stop.color.r, stop.color.g, stop.color.b);
+    const newRgb = oklchToRgb(oklch.l, oklch.c, targetHue);
+    return {
+      ...stop,
+      color: { ...stop.color, r: newRgb.r, g: newRgb.g, b: newRgb.b }
+    };
+  });
+  return { ...gradient, gradientStops: modifiedStops };
+}
+
+// setFill: a solid colour replaces the fills, unless the layer has gradients,
+// which keep their shape and take the hue of the target colour.
+function smartSetFill(node: GeometryMixin, targetColor: RGBA): boolean {
+  const solid: SolidPaint = targetColor.a < 1
+    ? { type: 'SOLID', color: { r: targetColor.r, g: targetColor.g, b: targetColor.b }, opacity: targetColor.a }
+    : { type: 'SOLID', color: { r: targetColor.r, g: targetColor.g, b: targetColor.b } };
+  const currentFills = node.fills;
+
+  if (currentFills === figma.mixed || !Array.isArray(currentFills) || currentFills.length === 0) {
+    node.fills = [solid];
+    return true;
+  }
+  if (!currentFills.some(fill => isGradientPaint(fill))) {
+    node.fills = [solid];
+    return true;
+  }
+
+  const targetHue = rgbToOklch(targetColor.r, targetColor.g, targetColor.b).h;
+  node.fills = currentFills.map(fill => isGradientPaint(fill) ? modifyGradientHue(fill, targetHue) : fill);
+  return true;
+}
+
 
 
 type SmartRenameCaseOnlyDelimiter = 'camelCase' | 'PascalCase' | '_' | '/' | '-' | ' ';
@@ -3068,8 +3103,9 @@ async function resolveIconFontLoad(
 }
 
 // Load every font used in a text node (including mixed font ranges) so that
-// characters can be safely modified.
-async function loadAllFontsForTextNode(textNode: TextNode): Promise<void> {
+// characters can be safely modified. Resolves to false when a font could not be loaded
+// (it is missing on this machine): writing to the layer would then throw.
+async function loadAllFontsForTextNode(textNode: TextNode): Promise<boolean> {
   const fontsToLoad: FontName[] = [];
 
   if (textNode.fontName === figma.mixed) {
@@ -3091,9 +3127,11 @@ async function loadAllFontsForTextNode(textNode: TextNode): Promise<void> {
   }
 
   // Load fonts sequentially to avoid triggering CppVm conflicts
+  let allLoaded = true;
   for (const font of fontsToLoad) {
-    await tryLoadFont(font);
+    if (!(await tryLoadFont(font))) allLoaded = false;
   }
+  return allLoaded;
 }
 
 // Load every font used in a text sublayer node (for STICKY and SHAPE_WITH_TEXT nodes)
@@ -3449,6 +3487,171 @@ function splitTextWithIndices(
  * Find substring range for matching user-entered substrings against full text.
  * Priority: exact match > case-insensitive > normalized (NFKC) > trimmed.
  */
+// A design-token line height as Figma stores it. The model is asked for a multiplier (1.2); the
+// plugin's own extraction writes pixels (24), "150%" or "auto". A bare number of 4 or less cannot
+// be a pixel height for readable text, so it is read as a multiplier: 1.2 is 120%, not 1.2 px.
+function parseTokenLineHeight(value: unknown): LineHeight | null {
+  if (typeof value === 'number') {
+    if (!isFinite(value) || value <= 0) return null;
+    return value <= 4
+      ? { value: Math.round(value * 10000) / 100, unit: 'PERCENT' }
+      : { value, unit: 'PIXELS' };
+  }
+  if (typeof value !== 'string') return null;
+  const text = value.trim().toLowerCase();
+  if (text === 'auto' || text === 'normal') return { unit: 'AUTO' };
+  const match = text.match(/^(\d*\.?\d+)\s*(px|%|em)?$/);
+  if (!match) return null;
+  const amount = parseFloat(match[1]);
+  if (!(amount > 0)) return null;
+  if (match[2] === '%') return { value: amount, unit: 'PERCENT' };
+  if (match[2] === 'em') return { value: Math.round(amount * 10000) / 100, unit: 'PERCENT' };
+  if (match[2] === 'px') return { value: amount, unit: 'PIXELS' };
+  return parseTokenLineHeight(amount);
+}
+
+// A design-token letter spacing: a number is pixels, "2%" and "0.02em" are relative to the font size.
+function parseTokenLetterSpacing(value: unknown): LetterSpacing | null {
+  if (typeof value === 'number') return isFinite(value) ? { value, unit: 'PIXELS' } : null;
+  if (typeof value !== 'string') return null;
+  const match = value.trim().toLowerCase().match(/^(-?\d*\.?\d+)\s*(px|%|em)?$/);
+  if (!match) return null;
+  const amount = parseFloat(match[1]);
+  if (match[2] === '%') return { value: amount, unit: 'PERCENT' };
+  if (match[2] === 'em') return { value: Math.round(amount * 10000) / 100, unit: 'PERCENT' };
+  return { value: amount, unit: 'PIXELS' };
+}
+
+// A CSS box-shadow value: "0 1px 2px rgba(0,0,0,0.1)", "0px 4px 8px 0px #00000040", "inset 0 1px 0 #fff".
+// Two to four lengths (x, y, blur, spread), with or without "px", and a colour before or after them.
+function parseCssShadow(value: unknown): { inset: boolean; x: number; y: number; blur: number; spread: number; color: RGBA } | null {
+  if (typeof value !== 'string') return null;
+  let rest = value.trim();
+  if (!rest) return null;
+  const inset = /\binset\b/i.test(rest);
+  rest = rest.replace(/\binset\b/gi, ' ');
+
+  let color: RGBA = { r: 0, g: 0, b: 0, a: 0.25 };
+  const rgbMatch = rest.match(/rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)(?:[\s,/]+([\d.]+)(%?))?\s*\)/i);
+  const hexMatch = rest.match(/#([0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{3})\b/i);
+  if (rgbMatch) {
+    const alpha = rgbMatch[4] === undefined ? 1 : parseFloat(rgbMatch[4]) / (rgbMatch[5] ? 100 : 1);
+    color = {
+      r: Math.min(255, parseFloat(rgbMatch[1])) / 255,
+      g: Math.min(255, parseFloat(rgbMatch[2])) / 255,
+      b: Math.min(255, parseFloat(rgbMatch[3])) / 255,
+      a: Math.max(0, Math.min(1, alpha))
+    };
+    rest = rest.replace(rgbMatch[0], ' ');
+  } else if (hexMatch) {
+    let digits = hexMatch[1];
+    if (digits.length === 3) digits = digits.split('').map(ch => ch + ch).join('');
+    color = {
+      r: parseInt(digits.substring(0, 2), 16) / 255,
+      g: parseInt(digits.substring(2, 4), 16) / 255,
+      b: parseInt(digits.substring(4, 6), 16) / 255,
+      a: digits.length === 8 ? parseInt(digits.substring(6, 8), 16) / 255 : 1
+    };
+    rest = rest.replace(hexMatch[0], ' ');
+  }
+
+  const lengths = (rest.match(/-?\d*\.?\d+(?:px)?/g) || []).map(part => parseFloat(part));
+  if (lengths.length < 2 || lengths.some(n => !isFinite(n))) return null;
+  const [x, y, blur = 0, spread = 0] = lengths;
+  return { inset, x, y, blur: Math.max(0, blur), spread, color };
+}
+
+// --- Saved chats ---
+// The plugin can be open in several files at once. Each window holds its own copy of the chat
+// list, and all of them write to the same clientStorage key. A window that wrote its whole copy
+// erased every chat another window had saved since that copy was loaded, so a save now carries
+// only what changed, and the change is applied to the list as it is stored at that moment.
+
+type ChatArchiveChange = { upsert?: any[]; remove?: any[]; limit?: number };
+
+const chatLastUsed = (chat: any): number => Number(chat && (chat.updatedAt || chat.createdAt)) || 0;
+
+// The stored list with one change applied: chats in `remove` are dropped, chats in `upsert` are
+// added or replace the stored chat of the same id. Above `limit`, the chats used longest ago are
+// dropped first, and never one that this change saves. Returned newest use first.
+function mergeChatArchives(stored: any, change: ChatArchiveChange): any[] {
+  const removed = new Set((Array.isArray(change.remove) ? change.remove : []).map(String));
+  const saved = (Array.isArray(change.upsert) ? change.upsert : []).filter(chat => chat && chat.id != null);
+  const byId = new Map<string, any>();
+  for (const chat of Array.isArray(stored) ? stored : []) {
+    if (chat && chat.id != null && !removed.has(String(chat.id))) byId.set(String(chat.id), chat);
+  }
+  for (const chat of saved) byId.set(String(chat.id), chat);
+
+  const merged = Array.from(byId.values()).sort((a, b) => chatLastUsed(b) - chatLastUsed(a));
+  const limit = Number(change.limit);
+  if (!(limit > 0) || merged.length <= limit) return merged;
+
+  const justSaved = new Set(saved.map(chat => String(chat.id)));
+  let excess = merged.length - limit;
+  // Walk from the chat used longest ago towards the newest.
+  for (let i = merged.length - 1; i >= 0 && excess > 0; i--) {
+    if (justSaved.has(String(merged[i].id))) continue;
+    merged.splice(i, 1);
+    excess--;
+  }
+  return merged;
+}
+
+// Reading the list, changing it and writing it back must not interleave with another save from
+// this window: the message handler is async, and two saves in a row would both read the list
+// before either wrote it. (Two windows can still interleave, for the few milliseconds this takes
+// instead of for as long as both are open; clientStorage has no way to rule that out.)
+let chatArchiveWrites: Promise<unknown> = Promise.resolve();
+
+function updateChatArchives(change: ChatArchiveChange): Promise<any[]> {
+  const write = chatArchiveWrites.then(async () => {
+    const stored = await figma.clientStorage.getAsync(SETTINGS_KEYS.CHAT_ARCHIVES);
+    const merged = mergeChatArchives(stored, change);
+    await figma.clientStorage.setAsync(SETTINGS_KEYS.CHAT_ARCHIVES, merged);
+    return merged;
+  });
+  chatArchiveWrites = write.catch(() => undefined);
+  return write;
+}
+
+// One line of "Duplicate with instructions", applied to the text of one layer.
+//   "Replace Draft with Final"    swaps a phrase, ignoring case, and leaves other text alone
+//   "Replace {text} with Final"   replaces the whole text: {text} stands for what the layer says
+//   "{text} (copy)"               builds the new text around the current one
+//   "Final"                       replaces the whole text
+// The Chinese form the translated placeholder suggests, "将 X 替换为 Y", reads the same way.
+function applyDuplicateTextInstruction(instruction: string, currentText: string): string {
+  const withCurrentText = (template: string) => template.replace(/\{text\}/g, () => currentText);
+  const replaceMatch = instruction.match(/^\s*replace\s+(.+?)\s+with\s+(.*)$/i)
+    || instruction.match(/^\s*将\s*(.+?)\s*替换为\s*(.*)$/);
+  if (replaceMatch) {
+    const search = replaceMatch[1].trim();
+    const replacement = withCurrentText(replaceMatch[2].trim());
+    if (search === '{text}') return replacement;
+    const pattern = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+    return currentText.replace(pattern, () => replacement);
+  }
+  if (instruction.includes('{text}')) return withCurrentText(instruction);
+  return instruction;
+}
+
+// A hyperlink target for a text range. A bare domain gets https://. Web, mail and phone links
+// pass through as written; any other scheme is refused instead of being rewritten
+// ("mailto:a@b.c" used to become "https://mailto:a@b.c").
+function normalizeHyperlinkUrl(raw: unknown): { url: string } | { error: string } {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value) return { error: 'The link needs a url' };
+  if (/^(https?:\/\/|mailto:|tel:)/i.test(value)) return { url: value };
+  if (value.startsWith('//')) return { url: `https:${value}` };
+  const scheme = value.match(/^([a-z][a-z0-9+.-]*):/i);
+  // "example.com:8080/path" has a colon but no scheme.
+  if (scheme && !/^[a-z0-9.-]+:\d+(\/|$)/i.test(value)) {
+    return { error: `Links that start with "${scheme[1]}:" are not supported` };
+  }
+  return { url: `https://${value}` };
+}
+
 function findSubstringTextRange(
   fullText: string,
   query: string,
@@ -5412,6 +5615,16 @@ async function loadFontForFontPreviewApply(
 /**
  * Universal Helper: Check if a node is nested inside an Instance.
  */
+// True when `node` sits somewhere below `ancestor`.
+function isDescendantOf(node: BaseNode, ancestor: BaseNode): boolean {
+  let current: BaseNode | null = node.parent;
+  while (current) {
+    if (current.id === ancestor.id) return true;
+    current = current.parent;
+  }
+  return false;
+}
+
 function isNodeInsideInstance(node: SceneNode): boolean {
   let curr = node.parent;
   while (curr) {
@@ -7935,7 +8148,8 @@ function resolveCompositeFillColorFromPaintArray(
 ): HueShiftCompositeColor | null {
   if (!Array.isArray(paints) || paints.length === 0) return null;
   let composite: HueShiftCompositeColor = { r: 0, g: 0, b: 0, a: 0 };
-  for (let i = paints.length - 1; i >= 0; i -= 1) {
+  // Figma lists paints bottom to top: the last one is drawn over the others.
+  for (let i = 0; i < paints.length; i += 1) {
     const color = paintToCompositeColor(paints[i]);
     if (!color) continue;
     composite = compositeOver(color, composite);
@@ -7963,46 +8177,136 @@ function resolveTextNodeCompositeFillColor(textNode: TextNode): HueShiftComposit
   return null;
 }
 
-function asSceneNode(node: BaseNode | null | undefined): SceneNode | null {
-  if (!node || !('type' in node)) return null;
-  const typed = node as SceneNode;
-  if (!('id' in typed)) return null;
-  return typed;
+// A colour somewhere behind a text layer. `undetermined` marks a place where an image, video or
+// pattern shows through, which has no single colour to measure contrast against.
+type TextBackdropColor = HueShiftCompositeColor & { undetermined?: boolean };
+
+function compositeBackdrop(over: TextBackdropColor, under: TextBackdropColor): TextBackdropColor {
+  const out: TextBackdropColor = compositeOver(over, under);
+  // What lies under an opaque layer does not show, so an image down there is no problem.
+  if (over.undetermined || (under.undetermined && over.a < 0.999)) out.undetermined = true;
+  return out;
 }
 
-function resolveBackgroundForTextNode(textNode: TextNode, selectedTopLevelNodes: SceneNode[]): HueShiftCompositeColor | null {
-  const selectedTopLevelIds = new Set(selectedTopLevelNodes.map((n) => n.id));
-  let selectedAncestor: SceneNode | null = null;
-  let cursor: BaseNode | null = textNode;
-  while (cursor && 'id' in cursor) {
-    if (selectedTopLevelIds.has(cursor.id)) {
-      selectedAncestor = cursor as SceneNode;
-      break;
+function layerOpacity(node: BaseNode): number {
+  const opacity = (node as any).opacity;
+  return typeof opacity === 'number' ? Math.max(0, Math.min(1, opacity)) : 1;
+}
+
+function withLayerOpacity(color: TextBackdropColor, node: BaseNode): TextBackdropColor {
+  const opacity = layerOpacity(node);
+  return opacity >= 0.999 ? color : { ...color, a: color.a * opacity };
+}
+
+// The fills of one layer as a single colour, or null when it paints nothing.
+function layerFillBackdrop(node: BaseNode): TextBackdropColor | null {
+  if (!('fills' in node)) return null;
+  const paints = (node as any).fills as readonly Paint[] | PluginAPI['mixed'];
+  if (!Array.isArray(paints)) return null;
+  let composite: TextBackdropColor = { r: 0, g: 0, b: 0, a: 0 };
+  for (const paint of paints as readonly Paint[]) {
+    if (paint.visible === false) continue;
+    const color = paintToCompositeColor(paint);
+    if (color) {
+      composite = compositeBackdrop(color, composite);
+      continue;
     }
+    const opacity = typeof paint.opacity === 'number' ? Math.max(0, Math.min(1, paint.opacity)) : 1;
+    composite = compositeBackdrop({ r: 0.5, g: 0.5, b: 0.5, a: opacity, undetermined: true }, composite);
+  }
+  return composite.a <= 0.000001 ? null : composite;
+}
+
+function boxContainsPoint(node: BaseNode, point: { x: number; y: number }): boolean {
+  const box = (node as any).absoluteBoundingBox as Rect | null | undefined;
+  if (!box) return false;
+  return point.x >= box.x && point.x <= box.x + box.width && point.y >= box.y && point.y <= box.y + box.height;
+}
+
+// What a layer that is not an ancestor of the text paints at `point`: its own fill, then the
+// children that cover the point, bottom to top. Other text is not a background.
+function layerBackdropAt(node: SceneNode, point: { x: number; y: number }): TextBackdropColor | null {
+  if (node.visible === false || node.type === 'TEXT') return null;
+  if ('isMask' in node && (node as any).isMask) return null;
+  if (!boxContainsPoint(node, point)) return null;
+  let painted: TextBackdropColor = layerFillBackdrop(node) || { r: 0, g: 0, b: 0, a: 0 };
+  if ('children' in node) {
+    for (const child of (node as ChildrenMixin).children) {
+      const childColor = layerBackdropAt(child as SceneNode, point);
+      if (childColor) painted = compositeBackdrop(childColor, painted);
+    }
+  }
+  if (painted.a <= 0.000001) return null;
+  return withLayerOpacity(painted, node);
+}
+
+// Text colour and background as they are drawn, for a contrast ratio.
+//
+// Walks from the outermost ancestor inward. Each container contributes its fill and the siblings
+// that sit behind the text and cover its centre, so a rectangle behind a label in the same group
+// counts. Each container's opacity then fades both the text and that background into what is
+// below, so text at 20% opacity measures as the pale colour it shows.
+//
+// Returns null when nothing behind the text has a colour, and `undetermined: true` when the
+// background is an image.
+function resolveTextContrastColors(
+  textNode: TextNode
+): { fg: HueShiftCompositeColor; bg: HueShiftCompositeColor } | { undetermined: true } | null {
+  const textColor = resolveTextNodeCompositeFillColor(textNode);
+  const box = textNode.absoluteBoundingBox;
+  if (!textColor || !box) return null;
+  const centre = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+
+  // chain[0] is the text; the last entry is the page.
+  const chain: BaseNode[] = [textNode];
+  let cursor: BaseNode | null = textNode.parent;
+  while (cursor && cursor.type !== 'DOCUMENT') {
+    chain.push(cursor);
     cursor = cursor.parent;
   }
 
-  // Build effective background from nearest container upward, preserving alpha compositing.
-  let composedBg: HueShiftCompositeColor | null = null;
-  let parent = asSceneNode(textNode.parent);
-  while (parent) {
-    const layerBg = resolveNodeCompositeFillColor(parent);
-    if (layerBg) {
-      composedBg = composedBg ? compositeOver(composedBg, layerBg) : layerBg;
-      if (composedBg.a >= 0.999) break;
-    }
-    if (selectedAncestor && parent.id === selectedAncestor.id && composedBg && composedBg.a >= 0.999) {
-      break;
-    }
-    parent = asSceneNode(parent.parent);
-  }
+  let foundBackground = false;
+  const render = (level: number, backdrop: TextBackdropColor): { bg: TextBackdropColor; fg: TextBackdropColor } => {
+    const container = chain[level];
+    const inner = chain[level - 1];
+    let group: TextBackdropColor = { r: 0, g: 0, b: 0, a: 0 };
 
-  if (!composedBg) return null;
-  if (composedBg.a < 0.999) {
-    // If still translucent, assume white canvas under the remaining alpha.
-    composedBg = compositeOver(composedBg, { r: 1, g: 1, b: 1, a: 1 });
-  }
-  return composedBg;
+    const ownFill = container.type === 'PAGE' ? null : layerFillBackdrop(container);
+    if (ownFill) {
+      group = compositeBackdrop(ownFill, group);
+      foundBackground = true;
+    }
+    if ('children' in container) {
+      for (const sibling of (container as ChildrenMixin).children) {
+        if (sibling.id === inner.id) break; // layers above the text do not sit behind it
+        const siblingColor = layerBackdropAt(sibling as SceneNode, centre);
+        if (siblingColor) {
+          group = compositeBackdrop(siblingColor, group);
+          foundBackground = true;
+        }
+      }
+    }
+
+    let bg: TextBackdropColor;
+    let fg: TextBackdropColor;
+    if (level === 1) {
+      bg = group;
+      fg = compositeBackdrop(withLayerOpacity(textColor, textNode), group);
+    } else {
+      ({ bg, fg } = render(level - 1, group));
+    }
+    return {
+      bg: compositeBackdrop(withLayerOpacity(bg, container), backdrop),
+      fg: compositeBackdrop(withLayerOpacity(fg, container), backdrop)
+    };
+  };
+
+  if (chain.length < 2) return null;
+  // Whatever stays see-through at the end shows the canvas, taken as white.
+  const { bg, fg } = render(chain.length - 1, { r: 1, g: 1, b: 1, a: 1 });
+  if (!foundBackground) return null;
+  if (bg.undetermined) return { undetermined: true };
+  return { fg, bg };
 }
 
 // Helper to get only the top-level nodes from a selection (filters out children if their parent is also selected)
@@ -14233,6 +14537,7 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
         let updated = 0;
         let skipped = 0;
         let failed = 0;
+        let missingFonts = 0;
 
         for (const node of selection) {
           const target = resolveVerticalTextSelectionTarget(node);
@@ -14245,7 +14550,14 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
 
           let styleTemplateNode: TextNode | null = null;
           try {
-            await loadAllFontsForTextNode(textNode);
+            // The text is rewritten below, and a re-run removes the existing columns first.
+            // Without the layer's fonts the rewrite throws, so stop before anything is removed.
+            if (!(await loadAllFontsForTextNode(textNode))) {
+              console.warn('local-verticalize-text: a font of this layer is missing, skipping', textNode.id);
+              failed++;
+              missingFonts++;
+              continue;
+            }
 
             // --- Get source text ---
             const sourceText = getVerticalTextSourceText(target, req);
@@ -14416,6 +14728,7 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
           updated,
           skipped,
           failed,
+          missingFonts,
           total: selection.length
         });
       } catch (error) {
@@ -16187,7 +16500,7 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
           } catch (_) { }
         }
 
-        // Format a number: max 2 decimal places, strip trailing zeros, cap % at 100
+        // Format a number: max 2 decimal places, strip trailing zeros
         function fmtNum(v: number): number {
           const rounded = Math.round(v * 100) / 100;
           return parseFloat(rounded.toFixed(2));
@@ -16196,10 +16509,9 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
           const n = fmtNum(v);
           return Number.isInteger(n) ? `${n}px` : `${n}px`;
         }
+        // Line height and letter spacing: 150% is a normal line height, so nothing is capped.
         function fmtPct(v: number): string {
-          const capped = Math.min(v, 100);
-          const n = fmtNum(capped);
-          return `${n}%`;
+          return `${fmtNum(v)}%`;
         }
 
         // Classify colors by heuristic — grouped into background / surface / text / brand / accent / semantic / border / overlay
@@ -16889,12 +17201,10 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
               await smartLoadFont({ family, style });
               textStyle.fontName = { family, style };
               textStyle.fontSize = s.fontSize || 16;
-              if (s.lineHeight && typeof s.lineHeight === 'number') {
-                textStyle.lineHeight = { value: s.lineHeight, unit: 'PIXELS' };
-              }
-              if (s.letterSpacing && typeof s.letterSpacing === 'number') {
-                textStyle.letterSpacing = { value: s.letterSpacing, unit: 'PIXELS' };
-              }
+              const lineHeight = parseTokenLineHeight(s.lineHeight);
+              if (lineHeight) textStyle.lineHeight = lineHeight;
+              const letterSpacing = parseTokenLetterSpacing(s.letterSpacing);
+              if (letterSpacing) textStyle.letterSpacing = letterSpacing;
               if (s.description) textStyle.description = s.description;
               createdCount++;
             } catch (e) {
@@ -16907,30 +17217,24 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
         if (dsData.effects && dsData.effects.shadows) {
           for (const s of dsData.effects.shadows) {
             try {
+              // Read the value first: a style made before a failed parse would be left behind empty.
+              const shadow = parseCssShadow(s.value);
+              if (!shadow) {
+                console.warn('Skipped a shadow token that could not be read:', s.name, s.value);
+                continue;
+              }
               const effectStyle = figma.createEffectStyle();
               effectStyle.name = s.name || 'Shadow';
-              // Parse shadow value: "Xpx Ypx Rpx Spx rgba(...)"
-              const parts = (s.value || '').match(/([-\d.]+)px\s+([-\d.]+)px\s+([-\d.]+)px\s+([-\d.]+)px\s+(.+)/);
-              if (parts) {
-                const colorMatch = parts[5].match(/rgba?\((\d+),\s*(\d+),\s*(\d+),?\s*([\d.]*)\)/);
-                const color = colorMatch ? {
-                  r: parseInt(colorMatch[1]) / 255,
-                  g: parseInt(colorMatch[2]) / 255,
-                  b: parseInt(colorMatch[3]) / 255,
-                  a: colorMatch[4] ? parseFloat(colorMatch[4]) : 1
-                } : { r: 0, g: 0, b: 0, a: 0.1 };
-
-                effectStyle.effects = [{
-                  type: 'DROP_SHADOW',
-                  color,
-                  offset: { x: parseFloat(parts[1]), y: parseFloat(parts[2]) },
-                  radius: parseFloat(parts[3]),
-                  spread: parseFloat(parts[4]),
-                  visible: true,
-                  blendMode: 'NORMAL'
-                }];
-                createdCount++;
-              }
+              effectStyle.effects = [{
+                type: shadow.inset ? 'INNER_SHADOW' : 'DROP_SHADOW',
+                color: shadow.color,
+                offset: { x: shadow.x, y: shadow.y },
+                radius: shadow.blur,
+                spread: shadow.spread,
+                visible: true,
+                blendMode: 'NORMAL'
+              }];
+              createdCount++;
             } catch (e) {
               console.warn('Failed to create effect style:', s.name, e);
             }
@@ -17691,7 +17995,8 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
         break;
       }
 
-      const selectedTopLevel = getTopLevelSelection(selection);
+      // Text over an image has no single background colour, so it is counted, not measured.
+      let undeterminedCount = 0;
       const entries: Array<{
         nodeId: string;
         ratio: number;
@@ -17704,11 +18009,14 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
       for (const nodeId of requestedIds) {
         const node = await figma.getNodeByIdAsync(nodeId);
         if (!node || node.type !== 'TEXT') continue;
-        const textColor = resolveTextNodeCompositeFillColor(node);
-        const bgColor = resolveBackgroundForTextNode(node, selectedTopLevel);
-        if (!textColor || !bgColor) continue;
-        // WCAG for translucent text should use effective rendered foreground over background.
-        const effectiveFg = textColor.a < 0.999 ? compositeOver(textColor, bgColor) : textColor;
+        const colors = resolveTextContrastColors(node);
+        if (!colors) continue;
+        if ('undetermined' in colors) {
+          undeterminedCount += 1;
+          continue;
+        }
+        // The colours as drawn: translucent text and faded layers are already blended in.
+        const { fg: effectiveFg, bg: bgColor } = colors;
         const ratio = wcagContrastRatio(effectiveFg, bgColor);
         const ratioText = `${ratio.toFixed(2)}:1`;
         entries.push({
@@ -17734,7 +18042,9 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
           type: 'hueshift-wcag-contrast-result',
           requestId,
           ok: false,
-          error: 'Unable to resolve contrast for bound text nodes',
+          error: undeterminedCount > 0
+            ? 'The text sits on an image, so its contrast cannot be measured'
+            : 'Unable to resolve contrast for bound text nodes',
         });
         break;
       }
@@ -17748,6 +18058,7 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
           worstRatio: worst.ratio,
           aaPass: worst.aaPass,
           evaluatedCount: entries.length,
+          undeterminedCount,
           entries,
         },
       });
@@ -17795,14 +18106,19 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
       };
 
       const entries: CheckerEntry[] = [];
+      // Text over an image has no single background colour, so it is counted, not measured.
+      let undeterminedCount = 0;
 
       for (const nodeId of uniqueIds) {
         const node = await figma.getNodeByIdAsync(nodeId);
         if (!node || node.type !== 'TEXT') continue;
-        const textColor = resolveTextNodeCompositeFillColor(node);
-        const bgColor = resolveBackgroundForTextNode(node, selectedTopLevel);
-        if (!textColor || !bgColor) continue;
-        const effectiveFg = textColor.a < 0.999 ? compositeOver(textColor, bgColor) : textColor;
+        const colors = resolveTextContrastColors(node);
+        if (!colors) continue;
+        if ('undetermined' in colors) {
+          undeterminedCount += 1;
+          continue;
+        }
+        const { fg: effectiveFg, bg: bgColor } = colors;
         const ratio = wcagContrastRatio(effectiveFg, bgColor);
         const textSizeClass = classifyWcagTextSizeFromTextNode(node);
         const { aa: aaRequired, aaa: aaaRequired } = wcagThresholdsForSize(textSizeClass);
@@ -17828,7 +18144,9 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
           type: 'color-contrast-checker-result',
           requestId,
           ok: false,
-          error: 'Could not resolve text and background colors for the selection.',
+          error: undeterminedCount > 0
+            ? 'The text sits on an image, so its contrast cannot be measured.'
+            : 'Could not resolve text and background colors for the selection.',
         });
         break;
       }
@@ -17844,6 +18162,7 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
         data: {
           worstRatio: worst.ratio,
           evaluatedCount: entries.length,
+          undeterminedCount,
           aaFailCount,
           aaaFailCount,
           entries,
@@ -18012,25 +18331,7 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
               const instruction = customInstructions[copyIndex];
               for (const textNode of textNodes) {
                 try {
-                  // Replace {text} placeholder with the instruction text
-                  let newText = instruction;
-                  if (instruction.includes('{text}')) {
-                    newText = instruction.replace(/{text}/g, textNode.characters);
-                  } else if (instruction.includes('Replace')) {
-                    // Try to parse "Replace X with Y" pattern
-                    const match = instruction.match(/Replace\s+(.+?)\s+with\s+(.+)/i);
-                    if (match) {
-                      const searchText = match[1].trim();
-                      const replaceText = match[2].trim();
-                      newText = textNode.characters.replace(new RegExp(searchText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), replaceText);
-                    } else {
-                      newText = instruction;
-                    }
-                  } else {
-                    // If no pattern found, replace entire text
-                    newText = instruction;
-                  }
-                  textNode.characters = newText;
+                  textNode.characters = applyDuplicateTextInstruction(instruction, textNode.characters);
                 } catch (e) {
                   console.warn('Failed to apply custom instruction:', e);
                 }
@@ -18366,6 +18667,16 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
       const commands = Array.isArray(incomingCommands)
         ? incomingCommands.map(graphSanitizeCommand).filter(Boolean)
         : [];
+      // Names and ids sometimes arrive as numbers (name: 2024). Every lookup below keys on strings,
+      // and Figma rejects a non-string layer name.
+      for (const cmd of commands) {
+        for (const field of ['name', 'refId', 'nodeId', 'parentId', 'parentName']) {
+          if (typeof cmd[field] === 'number' || typeof cmd[field] === 'boolean') cmd[field] = String(cmd[field]);
+        }
+        if (Array.isArray(cmd.nodeIds)) {
+          cmd.nodeIds = cmd.nodeIds.map((id: any) => (typeof id === 'number' ? String(id) : id));
+        }
+      }
       let success = 0;
       let failed = 0;
       let skipped = 0;
@@ -18397,6 +18708,30 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
       // Pre-load common fonts to speed up initial text operations
       smartLoadFont({ family: "Inter", style: "Regular" }).catch(() => { });
 
+      // Commands that make something new. They run in the creation pass and need no target layer.
+      const creationActions = new Set([
+        'createSection', 'createPage', 'createNodeFromSvg', 'createRectangle',
+        'createEllipse', 'createText', 'createFrame', 'createPolygon',
+        'createStar', 'createLine', 'createSticky', 'createShapeWithText',
+        'createButtonComponent', 'createPaintStyle', 'createTextStyle', 'createEffectStyle', 'createGridStyle',
+        'createRectangleWithImage', 'createGridLines', 'createPlaceholderSet', 'group', 'union', 'booleanUnion',
+        'subtract', 'booleanSubtract', 'intersect', 'booleanIntersect', 'exclude', 'booleanExclude',
+        'duplicate', 'createInstance', 'duplicateStyle',
+        'createVariableCollection', 'createVariable',
+        'applyAutoLayout', 'easyWrapper', 'createTable'
+      ]);
+
+      // True when the command registers a new node under its refId. On any other command a refId
+      // points at a node that already exists, so sharing one with its creator is not a conflict.
+      const createsRefId = (cmd: any): boolean => {
+        if (!cmd || !cmd.refId) return false;
+        if (creationActions.has(cmd.action)) return true;
+        if (cmd.action === 'createAdvancedGrid' || cmd.action === 'createComponentSet') return true;
+        // createComponent converts the node named by nodeId and registers the result under refId.
+        if (cmd.action === 'createComponent') return !!cmd.nodeId && cmd.nodeId !== cmd.refId;
+        return false;
+      };
+
       // Pass 0: Preflight Graph Analysis & Validation
       interface LayoutIntent {
         refId: string;
@@ -18413,15 +18748,20 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
       }
 
       const intentMap = new Map<string, LayoutIntent>();
-      const refIdSet = new Set<string>();
+      const refIdCreators = new Set<string>();
 
       // Initialize intent map and check for duplicate refIds
       for (const cmd of commands) {
         if (cmd.refId) {
-          if (refIdSet.has(cmd.refId)) {
-            throw new Error(`Two commands create the same refId "${cmd.refId}", so nothing was run`);
+          if (createsRefId(cmd)) {
+            if (refIdCreators.has(cmd.refId)) {
+              throw new Error(`Two commands create the same refId "${cmd.refId}", so nothing was run`);
+            }
+            refIdCreators.add(cmd.refId);
+          } else if (intentMap.has(cmd.refId)) {
+            // An edit that targets a refId another command creates: keep the creator's entry.
+            continue;
           }
-          refIdSet.add(cmd.refId);
 
           const name = String(cmd.name || '').toLowerCase();
           const shapeActions = new Set(['createEllipse', 'createPolygon', 'createStar', 'createLine', 'createNodeFromSvg', 'createVector']);
@@ -18545,11 +18885,13 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
       // Helper to register newly created node or style
       const registerCreatedNode = (node: any, refId?: string, name?: string) => {
         if (!node) return;
-        if (refId) {
-          createdNodes.set(refId, node);
+        // Both maps are keyed by string, and lookups lower-case the keys.
+        const refKey = refId === undefined || refId === null ? '' : String(refId);
+        if (refKey) {
+          createdNodes.set(refKey, node);
           // Persist refId as plugin data so we can resolve it even if the Map is cleared
           if ('setPluginData' in node) {
-            node.setPluginData('refId', refId);
+            node.setPluginData('refId', refKey);
           }
         }
         if (node.id) {
@@ -18557,9 +18899,9 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
         }
 
         // Priority: Explicit name param -> node.name -> cmd.name (via external logic if needed)
-        const finalName = name || (node && node.name);
-        if (finalName) {
-          createdNodesByName.set(finalName, node);
+        const finalName = (name !== undefined && name !== null && name !== '') ? name : (node && node.name);
+        if (finalName !== undefined && finalName !== null && finalName !== '') {
+          createdNodesByName.set(String(finalName), node);
         }
       };
 
@@ -19299,7 +19641,10 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
 
         // Check if all commands are createRectangle (indicates "Create grid" action)
         const allRectangles = originAlignedCreates.every(c => c.action === 'createRectangle');
-        shouldGroupRectangles = allRectangles && originAlignedCreates.length > 1;
+        // That action sends bare rectangles. Rectangles that name a parent belong in that parent,
+        // not in a new grid frame on the page.
+        const anyNamesParent = originAlignedCreates.some(c => c.parentId || c.parentName);
+        shouldGroupRectangles = allRectangles && !anyNamesParent && originAlignedCreates.length > 1;
 
         for (const c of originAlignedCreates) {
           const size = getDefaultSize(c);
@@ -19475,7 +19820,9 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
               found = true;
               updated = true;
               const solidOpacity = (solid as any).opacity ?? 1;
-              const nextOpacity = to.a !== undefined ? to.a : solidOpacity;
+              // A hex without alpha parses as fully opaque. Only a translucent target changes the
+              // paint's own opacity; otherwise a 10% fill would come back at 100%.
+              const nextOpacity = to.a !== undefined && to.a < 1 ? to.a : solidOpacity;
               return {
                 ...solid,
                 color: {
@@ -19565,7 +19912,7 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
               foundA = true;
               updated = true;
               const solidOpacity = (solid as any).opacity ?? 1;
-              const nextOpacity = b.a !== undefined ? b.a : solidOpacity;
+              const nextOpacity = b.a !== undefined && b.a < 1 ? b.a : solidOpacity;
               return {
                 ...solid,
                 color: { r: b.r, g: b.g, b: b.b },
@@ -19576,7 +19923,7 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
               foundB = true;
               updated = true;
               const solidOpacity = (solid as any).opacity ?? 1;
-              const nextOpacity = a.a !== undefined ? a.a : solidOpacity;
+              const nextOpacity = a.a !== undefined && a.a < 1 ? a.a : solidOpacity;
               return {
                 ...solid,
                 color: { r: a.r, g: a.g, b: a.b },
@@ -20789,17 +21136,6 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
         figma.currentPage.appendChild(rectangleFrame);
       }
 
-      const creationActions = new Set([
-        'createSection', 'createPage', 'createNodeFromSvg', 'createRectangle',
-        'createEllipse', 'createText', 'createFrame', 'createPolygon',
-        'createStar', 'createLine', 'createSticky', 'createShapeWithText',
-        'createButtonComponent', 'createPaintStyle', 'createTextStyle', 'createEffectStyle', 'createGridStyle',
-        'createRectangleWithImage', 'createGridLines', 'createPlaceholderSet', 'group', 'union', 'booleanUnion',
-        'subtract', 'booleanSubtract', 'intersect', 'booleanIntersect', 'exclude', 'booleanExclude',
-        'duplicate', 'createInstance', 'duplicateStyle',
-        'createVariableCollection', 'createVariable',
-        'applyAutoLayout', 'easyWrapper', 'createTable'
-      ]);
       const hierarchyActions = new Set(['appendChild', 'moveTo']);
       const layoutEnableActions = new Set(['setAutoLayout']);
 
@@ -20884,12 +21220,17 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
         sortCmd(cmd);
       }
 
-      const hierarchyCmds = (commands as any[]).filter(c => c && hierarchyActions.has(c.action));
+      const allHierarchyCmds = (commands as any[]).filter(c => c && hierarchyActions.has(c.action));
       const layoutEnableCmds = (commands as any[]).filter(c => c && layoutEnableActions.has(c.action)).map(c => ({ ...c, isPass3: true }));
       const layoutConfigCmds = (commands as any[]).filter(c => c && !creationActions.has(c.action) && !hierarchyActions.has(c.action)).map(c => ({ ...c, isPass4: true }));
       // Heuristic to resolve node even if ID is mangled or if container is targeted
-      const resolveNodeSmart = async (id: string | undefined): Promise<BaseNode | null> => {
-        if (!id || id.trim() === '') {
+      const resolveNodeSmart = async (rawId: unknown): Promise<BaseNode | null> => {
+        // An id can arrive as a number; every map below is keyed by string. Nothing else is read
+        // as an id: String(['12:34']) is "12:34", and the approval step in the UI has to see the
+        // same id this lookup uses.
+        if (typeof rawId !== 'string' && typeof rawId !== 'number') return null;
+        const id = String(rawId);
+        if (id.trim() === '') {
           return null;
         }
 
@@ -20959,27 +21300,74 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
         return null;
       };
 
-      // Helper to resolve parent specifically, with redirect for Instances and name fallback
-      const resolveParentSmart = async (id: string | undefined, name?: string): Promise<BaseNode & ChildrenMixin | null> => {
+      // Resolve the container a command names. Returns null when it does not exist or cannot hold
+      // children. Callers decide what a missing parent means: a new layer falls back to the page,
+      // a move or a group does not.
+      const resolveNamedParent = async (id: string | undefined, name?: string): Promise<(BaseNode & ChildrenMixin) | null> => {
         let target = await resolveNodeSmart(id);
 
         // Fallback to name if ID resolution failed or returned page
         if ((!target || target.type === 'PAGE') && name) {
-          target = await resolveNodeSmart(name);
+          target = (await resolveNodeSmart(name)) || target;
         }
 
-        if (!target) return figma.currentPage;
+        if (!target) return null;
 
         if (target.type === 'INSTANCE') {
+          // An instance cannot hold new layers. Its main component stands in only when this batch
+          // created that component: editing an existing component would change every instance of it.
           const main = await target.getMainComponentAsync();
-          if (main) return main;
+          if (main && createdNodes.has(main.id)) return main;
+          throw new Error(`"${target.name}" is an instance, so layers cannot be added inside it. Detach it or edit its main component.`);
         }
 
-        if ('appendChild' in target) {
-          return target as BaseNode & ChildrenMixin;
-        }
+        return 'appendChild' in target ? (target as BaseNode & ChildrenMixin) : null;
+      };
 
-        return figma.currentPage;
+      // Parent for a newly created layer: the named container, or the page when there is none.
+      const resolveParentSmart = async (id: string | undefined, name?: string): Promise<BaseNode & ChildrenMixin> => {
+        return (await resolveNamedParent(id, name)) || figma.currentPage;
+      };
+
+      // Where a group or boolean result goes: the parent the command names, otherwise the parent
+      // the layers already share, at the position of the top-most one, so they stay in their frame.
+      const resolveContainerForNodes = async (nodes: SceneNode[], cmd: any): Promise<{ parent: BaseNode & ChildrenMixin; index?: number }> => {
+        if (cmd.parentId || cmd.parentName) {
+          const named = await resolveNamedParent(cmd.parentId, cmd.parentName);
+          if (named) return { parent: named };
+        }
+        const own = nodes[0].parent;
+        if (own && 'appendChild' in own && own.type !== 'INSTANCE') {
+          const siblings = (own as ChildrenMixin).children;
+          const positions = nodes
+            .filter(n => n.parent && n.parent.id === own.id)
+            .map(n => siblings.findIndex(c => c.id === n.id))
+            .filter(i => i >= 0);
+          if (positions.length === 0) return { parent: own as BaseNode & ChildrenMixin };
+          // The index counts the parent's children after the grouped layers have left it.
+          const top = Math.max(...positions);
+          return { parent: own as BaseNode & ChildrenMixin, index: Math.max(0, top - positions.length + 1) };
+        }
+        return { parent: figma.currentPage };
+      };
+
+      // The number a command gave, or the default when it gave none. `value || fallback` also
+      // replaces an explicit 0, which turned "no blur" into a blur of 8.
+      const numberOr = (value: any, fallback: number): number => {
+        const parsed = typeof value === 'string' ? parseFloat(value) : value;
+        return typeof parsed === 'number' && isFinite(parsed) ? parsed : fallback;
+      };
+
+      // Text for a command that rewrites a layer's text. The documented key is "text"; the model
+      // sometimes sends the same value under a neighbouring name. Null when there is none:
+      // writing "" in that case would erase the layer and still report success.
+      const readTextValue = (cmd: any): string | null => {
+        for (const key of ['text', 'characters', 'content', 'value', 'newText']) {
+          const value = cmd[key];
+          if (typeof value === 'string') return value;
+          if (typeof value === 'number') return String(value);
+        }
+        return null;
       };
 
       // Helper to apply min/max sizing constraints if the node supports them
@@ -21029,8 +21417,16 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
 
       // Helper to append a node to its intended parent and handle positioning
       const appendToParent = async (node: SceneNode, cmd: any, size?: { width: number, height: number }) => {
-        const parent = await resolveParentSmart(cmd.parentId, cmd.parentName);
-        if (!parent) return; // Should not happen as it defaults to currentPage
+        let parent: BaseNode & ChildrenMixin;
+        try {
+          parent = await resolveParentSmart(cmd.parentId, cmd.parentName);
+        } catch (err) {
+          // The named parent cannot take new layers (it is an instance). Drop the layer that was
+          // just made for it instead of leaving it on the page. A component set holds layers
+          // that existed before, so it stays.
+          if (!node.removed && node.type !== 'COMPONENT_SET') node.remove();
+          throw err;
+        }
 
         parent.appendChild(node);
 
@@ -21144,21 +21540,28 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
       const duplicateCmds = creationCmds.filter(c => c.action === 'duplicate' || c.action === 'createInstance');
       const nonDuplicateCreationCmds = creationCmds.filter(c => c.action !== 'duplicate' && c.action !== 'createInstance');
 
-      // Identify setSimpleText commands that target pending instance/duplicate refIds.
-      // These must run AFTER createInstance so the target nodes actually exist.
+      // Commands aimed at a node that a duplicate/createInstance will make must run AFTER it,
+      // or they fail with "layer not found". A copy made with only a refId reuses its source's
+      // refId, so that refId already resolves and its commands keep their place.
       const pendingInstanceRefIds = new Set<string>();
       for (const dc of duplicateCmds) {
-        if (dc.refId) pendingInstanceRefIds.add(dc.refId);
+        if (dc.refId && dc.nodeId && dc.nodeId !== dc.refId) pendingInstanceRefIds.add(dc.refId);
       }
-      const postDuplicateConfigCmds = layoutConfigCmds.filter(c => {
-        if (c.action === 'setSimpleText') {
-          const targetId = c.nodeId || c.refId;
-          return targetId && pendingInstanceRefIds.has(targetId);
-        }
-        return false;
-      });
-      const mainLayoutConfigCmds = postDuplicateConfigCmds.length > 0
-        ? layoutConfigCmds.filter(c => !postDuplicateConfigCmds.includes(c))
+      const targetsPendingCopy = (c: any): boolean => {
+        if (pendingInstanceRefIds.size === 0) return false;
+        const targetId = c.nodeId || c.refId;
+        if (targetId && pendingInstanceRefIds.has(targetId)) return true;
+        if (c.parentId && pendingInstanceRefIds.has(c.parentId)) return true;
+        return Array.isArray(c.nodeIds) && c.nodeIds.some((id: any) => pendingInstanceRefIds.has(id));
+      };
+      const postDuplicateHierarchyCmds = allHierarchyCmds.filter(targetsPendingCopy);
+      const hierarchyCmds = postDuplicateHierarchyCmds.length > 0
+        ? allHierarchyCmds.filter(c => !postDuplicateHierarchyCmds.includes(c))
+        : allHierarchyCmds;
+      const postDuplicateLayoutCmds = layoutConfigCmds.filter(targetsPendingCopy);
+      const postDuplicateConfigCmds = [...postDuplicateHierarchyCmds, ...postDuplicateLayoutCmds];
+      const mainLayoutConfigCmds = postDuplicateLayoutCmds.length > 0
+        ? layoutConfigCmds.filter(c => !postDuplicateLayoutCmds.includes(c))
         : layoutConfigCmds;
 
       // Reassemble in order: Creation -> Hierarchy -> Layout Enable -> Layout Config -> Duplicates -> Post-Duplicate Config
@@ -21355,15 +21758,26 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
             'createGridStyle', 'updateGridStyle'
           ]);
 
+          // Commands that name their own targets (start/end points, a nodeIds list) or need none.
+          // They run once, whatever is selected, and they do not need a target layer.
+          const selfTargetedActions = new Set([
+            'createConnector', 'createAdvancedGrid', 'alignNodes', 'distributeNodes', 'createComponentSet',
+            'zoomToSelection', 'zoom-to-selection', 'setViewport', 'set-viewport'
+          ]);
+          // These read cmd.nodeIds themselves when it is given.
+          const nodeListActions = new Set(['select', 'selectNodes', 'alignToParent', 'snapToPixelGrid']);
+          const namesOwnTargets = selfTargetedActions.has(cmd.action) ||
+            (nodeListActions.has(cmd.action) && Array.isArray(cmd.nodeIds) && cmd.nodeIds.length > 0);
+
           // If the command doesn't target a specific node, expand it to all selected nodes
-          if (!cmd.nodeId && !cmd.refId && currentSelection.length > 1 && !creationActions.has(cmd.action) && !hierarchyActions.has(cmd.action) && !globalActions.has(cmd.action)) {
+          if (!cmd.nodeId && !cmd.refId && !namesOwnTargets && currentSelection.length > 1 && !creationActions.has(cmd.action) && !hierarchyActions.has(cmd.action) && !globalActions.has(cmd.action)) {
             const expandedCommands = currentSelection.map(node => ({ ...cmd, nodeId: node.id }));
             orderedCommands.splice(i, 1, ...expandedCommands);
             cmd = orderedCommands[i];
           }
 
           // Commands that require an existing node (except creation and global actions)
-          if (!creationActions.has(cmd.action) && !globalActions.has(cmd.action)) {
+          if (!creationActions.has(cmd.action) && !globalActions.has(cmd.action) && !selfTargetedActions.has(cmd.action)) {
             const targetId = cmd.nodeId || cmd.refId;
             node = await resolveNodeSmart(targetId);
 
@@ -21376,9 +21790,7 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
               beforeValue = getBeforeValue(node, cmd.action);
             }
 
-            if (!node && cmd.action !== 'createComponentSet' &&
-              cmd.action !== 'zoomToSelection' && cmd.action !== 'zoom-to-selection' &&
-              cmd.action !== 'setViewport' && cmd.action !== 'set-viewport') {
+            if (!node && !namesOwnTargets) {
               // Pass 3 commands run again in pass 4, so count them once.
               if (!cmd.isPass3) {
                 failed++;
@@ -21969,7 +22381,7 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
             const cols = Math.max(1, Math.min(50, cmd.cols || 3));
             const cellWidth = Math.max(1, Math.min(500, cmd.cellWidth || 100));
             const cellHeight = Math.max(1, Math.min(500, cmd.cellHeight || 80));
-            const spacing = Math.max(0, Math.min(100, cmd.spacing || 16));
+            const spacing = Math.max(0, Math.min(100, numberOr(cmd.spacing, 16)));
 
             // Pattern-specific settings
             const centerX = 0;
@@ -22410,6 +22822,7 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
 
             if (!sourceNode) {
               console.error('Duplicate failed: Source node not found', sourceId);
+              if (!firstError) firstError = { action: cmd.action, nodeId: sourceId, message: sourceId ? `Layer "${sourceId}" was not found` : 'duplicate needs a nodeId' };
               failed++;
               continue;
             }
@@ -22433,9 +22846,17 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
             const srcLayoutV = ('layoutSizingVertical' in sourceNode) ? (sourceNode as any).layoutSizingVertical : null;
 
             if (cmd.parentId) {
-              const parent = await resolveParentSmart(cmd.parentId, cmd.parentName);
-              if (parent && 'appendChild' in parent) {
-                parent.appendChild(clone);
+              let namedParent: (BaseNode & ChildrenMixin) | null = null;
+              try {
+                namedParent = await resolveNamedParent(cmd.parentId, cmd.parentName);
+              } catch (err) {
+                if (!clone.removed) clone.remove();
+                throw err;
+              }
+              // A parent that cannot be found keeps the copy beside its source, not on the page root.
+              const cloneParent = namedParent || (sourceNode.parent as (BaseNode & ChildrenMixin) | null);
+              if (cloneParent && 'appendChild' in cloneParent) {
+                cloneParent.appendChild(clone);
               }
             } else if (sourceNode.parent) {
               (sourceNode.parent as ChildrenMixin).appendChild(clone);
@@ -24367,8 +24788,8 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
               if (n) nodes.push(n);
             }
             if (nodes.length > 0) {
-              const parent = await resolveParentSmart(cmd.parentId, cmd.parentName);
-              const group = figma.group(nodes, parent || figma.currentPage);
+              const { parent, index } = await resolveContainerForNodes(nodes, cmd);
+              const group = figma.group(nodes, parent, index);
               registerCreatedNode(group, cmd.refId, cmd.name);
               if (cmd.name) group.name = cmd.name;
 
@@ -24393,8 +24814,8 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
               if (n) nodes.push(n);
             }
             if (nodes.length >= 2) {
-              const parent = await resolveParentSmart(cmd.parentId, cmd.parentName);
-              const result = figma.union(nodes, parent || figma.currentPage);
+              const { parent, index } = await resolveContainerForNodes(nodes, cmd);
+              const result = figma.union(nodes, parent, index);
               registerCreatedNode(result, cmd.refId, cmd.name);
               if (cmd.name) result.name = cmd.name;
 
@@ -24417,8 +24838,8 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
               if (n) nodes.push(n);
             }
             if (nodes.length >= 2) {
-              const parent = await resolveParentSmart(cmd.parentId, cmd.parentName);
-              const result = figma.subtract(nodes, parent || figma.currentPage);
+              const { parent, index } = await resolveContainerForNodes(nodes, cmd);
+              const result = figma.subtract(nodes, parent, index);
               registerCreatedNode(result, cmd.refId, cmd.name);
               if (cmd.name) result.name = cmd.name;
 
@@ -24441,8 +24862,8 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
               if (n) nodes.push(n);
             }
             if (nodes.length >= 2) {
-              const parent = await resolveParentSmart(cmd.parentId, cmd.parentName);
-              const result = figma.intersect(nodes, parent || figma.currentPage);
+              const { parent, index } = await resolveContainerForNodes(nodes, cmd);
+              const result = figma.intersect(nodes, parent, index);
               registerCreatedNode(result, cmd.refId, cmd.name);
               if (cmd.name) result.name = cmd.name;
 
@@ -24465,8 +24886,8 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
               if (n) nodes.push(n);
             }
             if (nodes.length >= 2) {
-              const parent = await resolveParentSmart(cmd.parentId, cmd.parentName);
-              const result = figma.exclude(nodes, parent || figma.currentPage);
+              const { parent, index } = await resolveContainerForNodes(nodes, cmd);
+              const result = figma.exclude(nodes, parent, index);
               registerCreatedNode(result, cmd.refId, cmd.name);
               if (cmd.name) result.name = cmd.name;
 
@@ -24594,7 +25015,7 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
           if (cmd.action === 'alignToParent') {
             // Align a single node (or multiple nodes) relative to their parent's bounds.
             // Works for any node inside a frame/group/page.
-            const nodeIds = cmd.nodeIds || (cmd.nodeId ? [cmd.nodeId] : []);
+            const nodeIds = cmd.nodeIds || (cmd.nodeId ? [cmd.nodeId] : (node ? [node.id] : []));
             const alignment: string = cmd.alignment || 'CENTER';
 
             let alignedAny = false;
@@ -24686,7 +25107,7 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
           if (cmd.action === 'snapToPixelGrid') {
             // Snap node position and size to the nearest whole pixels.
             // Eliminates sub-pixel values for crisp rendering.
-            const nodeIds = cmd.nodeIds || (cmd.nodeId ? [cmd.nodeId] : []);
+            const nodeIds = cmd.nodeIds || (cmd.nodeId ? [cmd.nodeId] : (node ? [node.id] : []));
 
             let snappedAny = false;
             for (const id of nodeIds) {
@@ -25615,7 +26036,26 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
               break;
             }
 
-            case 'setFill':
+            case 'setFill': {
+              if (!('fills' in node)) {
+                failed++;
+                if (!firstError) firstError = { action: cmd.action, nodeId: node.id, message: 'This layer cannot have a fill' };
+                break;
+              }
+              if (typeof cmd.color !== 'string' || !/^#?([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(cmd.color.trim())) {
+                failed++;
+                if (!firstError) firstError = { action: cmd.action, nodeId: node.id, message: 'setFill needs a hex color such as #3B82F6' };
+                break;
+              }
+              const fillColor = parseHexColor(cmd.color);
+              if (smartSetFill(node as GeometryMixin, fillColor)) {
+                success++;
+              } else {
+                failed++;
+              }
+              break;
+            }
+
             case 'simulateOklchGradient': {
               let changed = false;
               const includeFills = cmd.includeFills !== false;
@@ -26633,15 +27073,13 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
 
             case 'ungroup':
               if (node.type === 'GROUP') {
-                const parent = node.parent as ChildrenMixin;
-                const children = [...(node as GroupNode).children];
-                for (const child of children) {
-                  parent.appendChild(child);
-                }
-                node.remove();
+                // Figma's own ungroup leaves the children where the group was in the layer order.
+                // Appending them one by one put them on top of every sibling.
+                figma.ungroup(node as GroupNode);
                 success++;
               } else {
                 failed++;
+                if (!firstError) firstError = { action: cmd.action, nodeId: node.id, message: 'Only groups can be ungrouped' };
               }
               break;
 
@@ -27581,9 +28019,9 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
                 const shadow: DropShadowEffect = {
                   type: 'DROP_SHADOW',
                   color: { r: color.r, g: color.g, b: color.b, a: color.a },
-                  offset: { x: cmd.offsetX || 0, y: cmd.offsetY || 4 },
-                  radius: cmd.blur || 8,
-                  spread: cmd.spread || 0,
+                  offset: { x: numberOr(cmd.offsetX, 0), y: numberOr(cmd.offsetY, 4) },
+                  radius: Math.max(0, numberOr(cmd.blur, 8)),
+                  spread: numberOr(cmd.spread, 0),
                   visible: true,
                   blendMode: 'NORMAL'
                 };
@@ -27600,9 +28038,9 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
                 const innerShadow: InnerShadowEffect = {
                   type: 'INNER_SHADOW',
                   color: { r: innerColor.r, g: innerColor.g, b: innerColor.b, a: innerColor.a },
-                  offset: { x: cmd.offsetX || 0, y: cmd.offsetY || 4 },
-                  radius: cmd.blur || 8,
-                  spread: cmd.spread || 0,
+                  offset: { x: numberOr(cmd.offsetX, 0), y: numberOr(cmd.offsetY, 4) },
+                  radius: Math.max(0, numberOr(cmd.blur, 8)),
+                  spread: numberOr(cmd.spread, 0),
                   visible: true,
                   blendMode: 'NORMAL'
                 };
@@ -27617,7 +28055,7 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
               if ('effects' in node) {
                 const layerBlur = {
                   type: 'LAYER_BLUR',
-                  radius: cmd.radius || 10,
+                  radius: Math.max(0, numberOr(cmd.radius, 10)),
                   visible: true
                 } as Effect;
                 (node as BlendMixin).effects = [...(node as BlendMixin).effects, layerBlur];
@@ -27631,7 +28069,7 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
               if ('effects' in node) {
                 const bgBlur = {
                   type: 'BACKGROUND_BLUR',
-                  radius: cmd.radius || 10,
+                  radius: Math.max(0, numberOr(cmd.radius, 10)),
                   visible: true
                 } as Effect;
                 (node as BlendMixin).effects = [...(node as BlendMixin).effects, bgBlur];
@@ -28276,6 +28714,13 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
             }
 
             case 'setSimpleText': {
+              const textValue = readTextValue(cmd);
+              if (textValue === null) {
+                failed++;
+                if (!firstError) firstError = { action: cmd.action, nodeId: node.id, message: `${cmd.action} needs a "text" value` };
+                break;
+              }
+              cmd.text = textValue;
               // High-performance text setter for bulk operations (Direct UI, Realistic Data)
               // DOES NOT support:
               // - style preservation (resets to full node style)
@@ -28370,6 +28815,13 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
 
             case 'setText':
             case 'updateText': {
+              const textValue = readTextValue(cmd);
+              if (textValue === null) {
+                failed++;
+                if (!firstError) firstError = { action: cmd.action, nodeId: node.id, message: `${cmd.action} needs a "text" value` };
+                break;
+              }
+              cmd.text = textValue;
               let textTarget: TextNode | StickyNode | ShapeWithTextNode | null = null;
               let instanceTextUpdated = false;
 
@@ -28905,21 +29357,19 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
                     : (typeof cmd.substring === 'string' ? cmd.substring : '');
                   if (substring) {
                     const match = findSubstringTextRange(fullText, substring, cmd.occurrence ?? 0);
-                    if (match) {
-                      rangeStart = match.start;
-                      rangeEnd = match.end;
+                    if (!match) {
+                      // Linking the whole layer instead would be a different edit from the one asked for.
+                      if (!firstError) firstError = { action: cmd.action, nodeId: node.id, message: `"${substring}" was not found in the text` };
+                      failed++;
+                      break;
                     }
+                    rangeStart = match.start;
+                    rangeEnd = match.end;
                   }
 
                   // Ensure valid range
                   rangeStart = Math.max(0, Math.min(rangeStart, fullText.length));
                   rangeEnd = Math.max(rangeStart, Math.min(rangeEnd, fullText.length));
-
-                  // Normalize URL from url/href/value and auto-prefix if missing scheme
-                  const rawUrl = (cmd.url || cmd.href || cmd.value || '').trim();
-                  const normalizedUrl = rawUrl && !/^https?:\/\//i.test(rawUrl)
-                    ? `https://${rawUrl}`
-                    : rawUrl;
 
                   if (rangeStart === rangeEnd) {
                     if (!firstError) firstError = { action: cmd.action, nodeId: node.id, message: 'Empty text range for hyperlink' };
@@ -28927,10 +29377,28 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
                     break;
                   }
 
-                  textNode.setRangeHyperlink(rangeStart, rangeEnd, {
-                    type: cmd.linkType || 'URL',
-                    value: normalizedUrl || ''
-                  });
+                  let linkTarget: HyperlinkTarget;
+                  if (String(cmd.linkType || 'URL').toUpperCase() === 'NODE') {
+                    // A link to another layer carries that layer's id, never a URL.
+                    const linkNodeRef = cmd.targetNodeId || cmd.linkNodeId || cmd.url || cmd.href || cmd.value;
+                    const linkNode = await resolveNodeSmart(linkNodeRef);
+                    if (!linkNode) {
+                      if (!firstError) firstError = { action: cmd.action, nodeId: node.id, message: `Link target "${linkNodeRef || ''}" was not found` };
+                      failed++;
+                      break;
+                    }
+                    linkTarget = { type: 'NODE', value: linkNode.id };
+                  } else {
+                    const normalized = normalizeHyperlinkUrl(cmd.url || cmd.href || cmd.value);
+                    if ('error' in normalized) {
+                      if (!firstError) firstError = { action: cmd.action, nodeId: node.id, message: normalized.error };
+                      failed++;
+                      break;
+                    }
+                    linkTarget = { type: 'URL', value: normalized.url };
+                  }
+
+                  textNode.setRangeHyperlink(rangeStart, rangeEnd, linkTarget);
                   success++;
                 } catch (error) {
                   console.error('setRangeHyperlink failed', error);
@@ -29003,10 +29471,14 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
                     : (typeof cmd.substring === 'string' ? cmd.substring : '');
                   if (substring) {
                     const match = findSubstringTextRange(fullText, substring, cmd.occurrence ?? 0);
-                    if (match) {
-                      rangeStart = match.start;
-                      rangeEnd = match.end;
+                    if (!match) {
+                      // Colouring the whole layer instead would be a different edit from the one asked for.
+                      if (!firstError) firstError = { action: cmd.action, nodeId: node.id, message: `"${substring}" was not found in the text` };
+                      failed++;
+                      break;
                     }
+                    rangeStart = match.start;
+                    rangeEnd = match.end;
                   }
 
                   rangeStart = Math.max(0, Math.min(rangeStart, fullText.length));
@@ -29204,9 +29676,15 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
             // FigJam Shape with Text modification
             case 'setShapeText':
               if (node.type === 'SHAPE_WITH_TEXT') {
+                const shapeText = readTextValue(cmd);
+                if (shapeText === null) {
+                  failed++;
+                  if (!firstError) firstError = { action: cmd.action, nodeId: node.id, message: 'setShapeText needs a "text" value' };
+                  break;
+                }
                 const shapeNode = node as ShapeWithTextNode;
                 await smartLoadFont({ family: "Inter", style: "Medium" });
-                shapeNode.text.characters = cmd.text || '';
+                shapeNode.text.characters = shapeText;
                 success++;
               } else {
                 failed++;
@@ -29750,7 +30228,7 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
                   newGrid = {
                     pattern: 'COLUMNS',
                     alignment: cmd.alignment || 'STRETCH',
-                    gutterSize: cmd.gutter || 20,
+                    gutterSize: Math.max(0, numberOr(cmd.gutter, 20)),
                     count: cmd.count || 12,
                     offset: cmd.offset || 0,
                     visible: cmd.visible !== false,
@@ -29760,7 +30238,7 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
                   newGrid = {
                     pattern: 'ROWS',
                     alignment: cmd.alignment || 'STRETCH',
-                    gutterSize: cmd.gutter || 20,
+                    gutterSize: Math.max(0, numberOr(cmd.gutter, 20)),
                     count: cmd.count || 12,
                     offset: cmd.offset || 0,
                     visible: cmd.visible !== false,
@@ -29848,8 +30326,25 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
 
             case 'appendChild':
             case 'moveTo': {
-              const targetParent = await resolveParentSmart(cmd.parentId, cmd.parentName);
-              if (targetParent && 'appendChild' in targetParent) {
+              if (!cmd.parentId && !cmd.parentName) {
+                failed++;
+                if (!firstError) firstError = { action: cmd.action, nodeId: node.id, message: `${cmd.action} needs a parentId` };
+                break;
+              }
+              // A parent that cannot be found is an error: falling back to the page would pull
+              // the layer out of its frame and still report success.
+              const targetParent = await resolveNamedParent(cmd.parentId, cmd.parentName);
+              if (!targetParent) {
+                failed++;
+                if (!firstError) firstError = { action: cmd.action, nodeId: node.id, message: `Parent "${cmd.parentId || cmd.parentName}" was not found` };
+                break;
+              }
+              if (targetParent.id === node.id || isDescendantOf(targetParent, node)) {
+                failed++;
+                if (!firstError) firstError = { action: cmd.action, nodeId: node.id, message: 'A layer cannot be moved into itself' };
+                break;
+              }
+              if ('appendChild' in targetParent) {
                 (targetParent as ChildrenMixin).appendChild(node);
 
                 // Only apply intended coordinates if parent is NOT auto layout (or child is absolute)
@@ -29889,11 +30384,16 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
 
             case 'flatten':
               if (node.type === 'GROUP' || node.type === 'FRAME' || node.type === 'BOOLEAN_OPERATION') {
-                const flattened = figma.flatten([node]);
+                // Without a parent, figma.flatten puts the result at the page root.
+                const flattenParent = node.parent;
+                const flattened = (flattenParent && 'appendChild' in flattenParent)
+                  ? figma.flatten([node], flattenParent as BaseNode & ChildrenMixin, (flattenParent as ChildrenMixin).children.indexOf(node))
+                  : figma.flatten([node]);
                 if (cmd.name) flattened.name = cmd.name;
                 success++;
               } else {
                 failed++;
+                if (!firstError) firstError = { action: cmd.action, nodeId: node.id, message: 'Only groups, frames and boolean shapes can be flattened' };
               }
               break;
 
@@ -30013,7 +30513,7 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
                 const textNodeLocalY = textNode.relativeTransform[1][2];
 
                 // Ruby positioning settings
-                const rubyGap = cmd.rubyGap || 2; // Gap between ruby and base text
+                const rubyGap = numberOr(cmd.rubyGap, 2); // Gap between ruby and base text
                 const defaultRubyRatio = cmd.rubyFontSizeRatio || 0.5; // Default ruby size ratio
 
                 // Determine wrapping width based on auto-resize mode
@@ -30417,6 +30917,11 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
         }
       }
 
+      // A layer made for a parent that a later duplicate/createInstance created is still on the page.
+      if (!executionCancelled && duplicateCmds.length > 0 && intendedParents.size > 0) {
+        await performHierarchyCorrection();
+      }
+
       // The layers above are already in place, so a problem in these clean-up passes must not hide the result.
       try {
       // Pass 4.5: Auto-fix text sizing and icon sizing for created nodes
@@ -30661,16 +31166,19 @@ async function handleUiMessage(msg: PluginMessage): Promise<void> {
 
     case 'save-chat-archives': {
       try {
-        const archives = (msg as any).archives;
-        await figma.clientStorage.setAsync(SETTINGS_KEYS.CHAT_ARCHIVES, archives);
-        
-        // Calculate approximate size to send back for usage meter
-        const archivesJson = JSON.stringify(archives);
-        const size = archivesJson.length;
-        
-        figma.ui.postMessage({ 
+        const change = msg as any;
+        const archives = await updateChatArchives({ upsert: change.upsert, remove: change.remove, limit: change.limit });
+
+        // `known` is the window's own list as id -> updatedAt. Only the chats it does not hold in
+        // that version go back to it: the ones another window saved or changed.
+        const known = change.known && typeof change.known === 'object' ? change.known : {};
+        figma.ui.postMessage({
           type: 'chat-archives-saved',
-          size: size
+          saveId: change.saveId,
+          // Approximate size, for the usage meter
+          size: JSON.stringify(archives).length,
+          ids: archives.map(chat => String(chat.id)),
+          archives: archives.filter(chat => known[String(chat.id)] !== chat.updatedAt)
         });
       } catch (error) {
         console.error('Failed to save chat archives:', error);

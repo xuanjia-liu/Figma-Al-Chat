@@ -1,21 +1,5 @@
 import { jsStringAttr } from '../../utils/html.js';
-function buildCommentThreads(figmaComments) {
-  const threads = new Map();
-  const topLevelComments = [];
-
-  figmaComments.forEach(comment => {
-    if (comment.parent_id) {
-      if (!threads.has(comment.parent_id)) {
-        threads.set(comment.parent_id, []);
-      }
-      threads.get(comment.parent_id).push(comment);
-    } else {
-      topLevelComments.push(comment);
-    }
-  });
-
-  return { threads, topLevelComments };
-}
+import { filterVisibleComments } from './filters.js';
 
 export function createCommentsDrawerHelpers({
   getState,
@@ -374,62 +358,29 @@ export function createCommentsDrawerHelpers({
       peopleFilterIncludeRepliesMentions,
     } = getState();
 
-    const { threads, topLevelComments } = buildCommentThreads(figmaComments);
-
-    let filteredComments = showResolvedComments
-      ? topLevelComments
-      : topLevelComments.filter(c => !c.resolved_at);
-
-    if (currentCommentsScope === 'page') {
-      filteredComments = filteredComments.filter(c => {
-        const nodeId = c.client_meta?.node_id;
-        if (!nodeId) return false;
-        const pageId = commentNodePageMap.get(nodeId);
-        return !pageId || pageId === figmaCurrentPageId;
-      });
-    } else if (currentCommentsScope === 'selection') {
-      const selectedIds = new Set();
-      const selectedNodes = lastKnownSelectionItems || [];
-      selectedNodes.forEach(node => {
-        selectedIds.add(node.id);
-        if (node.descendantIds) {
-          node.descendantIds.forEach(id => selectedIds.add(id));
-        }
-      });
-      filteredComments = filteredComments.filter(c => {
-        const nodeId = c.client_meta?.node_id;
-        return nodeId && selectedIds.has(nodeId);
-      });
-    }
+    const selectedNodeIds = new Set();
+    (lastKnownSelectionItems || []).forEach(node => {
+      selectedNodeIds.add(node.id);
+      if (node.descendantIds) {
+        node.descendantIds.forEach(id => selectedNodeIds.add(id));
+      }
+    });
 
     commentsWithPeopleReplyMatches.clear();
-    if (selectedAuthorsFilter.size > 0 || selectedMentionsFilter.size > 0) {
-      filteredComments = filteredComments.filter(c => commentMatchesPeopleFilter(c, threads, true));
-    }
-
-    const searchFilteredComments = filterCommentsBySearch(filteredComments, getState().commentsSearchQuery, threads);
-    filteredComments = searchFilteredComments;
-
-    if (commentsFilterBy === 'pending') {
-      filteredComments = filteredComments.filter(c => {
-        const replies = threads.get(c.id) || [];
-        if (replies.length > 0) {
-          const sortedReplies = [...replies].sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
-          const lastReply = sortedReplies[sortedReplies.length - 1];
-          return lastReply.user.id !== figmaCurrentUser?.id;
-        }
-        return c.user.id !== figmaCurrentUser?.id;
-      });
-    }
-
-    if (commentsFilterBy === 'bookmarked') {
-      const { isPromptCommentBookmarked: isBookmarkedFn } = getState();
-      if (typeof isBookmarkedFn === 'function') {
-        filteredComments = filteredComments.filter(c => isBookmarkedFn(c.id));
-      } else {
-        filteredComments = [];
-      }
-    }
+    const { visible: filteredComments, threads, topLevelComments } = filterVisibleComments(figmaComments, {
+      showResolved: showResolvedComments,
+      scope: currentCommentsScope,
+      pageOfNode: commentNodePageMap,
+      currentPageId: figmaCurrentPageId,
+      selectedNodeIds,
+      matchesPeople: (selectedAuthorsFilter.size > 0 || selectedMentionsFilter.size > 0)
+        ? (comment, commentThreads) => commentMatchesPeopleFilter(comment, commentThreads, true)
+        : null,
+      search: (list, commentThreads) => filterCommentsBySearch(list, getState().commentsSearchQuery, commentThreads),
+      filterBy: commentsFilterBy,
+      currentUserId: figmaCurrentUser?.id,
+      isBookmarked: getState().isPromptCommentBookmarked,
+    });
 
     const sortFn = {
       activity: (a, b) => {

@@ -37,7 +37,7 @@ test('agent commands that delete or reach outside the selection are reviewed', (
     { action: 'delete', nodeId: 'new' },
     { action: 'selectNodes', nodeIds: ['9:9'] }
   ], known);
-  assert.deepEqual(review.destructive, [{ action: 'delete', target: 'Card' }]);
+  assert.deepEqual(review.destructive, [{ action: 'delete', target: 'Card' }, { action: 'delete', target: 'new' }]);
   assert.deepEqual(review.outside, [{ action: 'setFillColor', target: '9:9' }]);
 });
 

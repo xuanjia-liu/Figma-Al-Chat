@@ -31,7 +31,12 @@ import { createStickiesApi } from './features/stickies/api.js';
 import { createStickiesDrawerHelpers } from './features/stickies/drawer.js';
 import { createInitialModelMetadata } from './features/models.js';
 import { classifyAiError, createAiHttpError } from './features/ai-errors.js';
+import { readGeminiReply, readOpenAIReply } from './features/ai-replies.js';
+import { isTextOnlyOpenAIModel, repairChatRequestBody } from './features/openai-compat.js';
+import { describeKnownArchives, reconcileChatArchives } from './features/chat-archives.js';
 import { findCommandsToReview, indexKnownNodes } from './features/agent/command-review.js';
+import { mentionsFigmaComments } from './features/comments/context.js';
+import { filterVisibleComments } from './features/comments/filters.js';
 import {
   actionIcons,
   buildQuickActionsList,
@@ -304,6 +309,27 @@ import * as THREE from 'three';
       if (message && message.trim()) segments.push(message.trim());
       if (codeTexts.length > 0) segments.push(codeTexts.join('\n\n'));
       return segments.join('\n\n').trim();
+    }
+
+    // The conversation before the message that is being sent. Every caller of an Agent or Audit
+    // sender adds the user's message to chatHistory first, so the chat is saved with it even when
+    // the request fails, and the sender then adds the full prompt for that same message. Sending
+    // the history's copy as well put the message, with any images, into each request twice.
+    function getHistoryBeforeCurrentTurn() {
+      const last = chatHistory[chatHistory.length - 1];
+      return last && last.role === 'user' ? chatHistory.slice(0, -1) : chatHistory.slice();
+    }
+
+    // Adds the user's turn to chatHistory for the Ask senders, which send the history as it is.
+    // Some callers (a quick action, a follow-up answer, a resend) have already added the message:
+    // their copy is replaced, where it used to be doubled.
+    function recordUserTurn(parts, message) {
+      const sent = String(message || '').trim();
+      const last = chatHistory[chatHistory.length - 1];
+      const alreadyThere = !!sent && !!last && last.role === 'user' &&
+        (last.parts || []).some(part => typeof part.text === 'string' && part.text.trim() === sent);
+      if (alreadyThere) chatHistory[chatHistory.length - 1] = { role: 'user', parts };
+      else chatHistory.push({ role: 'user', parts });
     }
 
     function createUserHistoryParts(message, imageDataUrls = [], codeTexts = []) {
@@ -1417,8 +1443,32 @@ import * as THREE from 'three';
       return fetch(url, init);
     }
 
-    function openAICompatFetch(path, init) {
-      return compatHttpFetch(openAICompatUrl(path), init);
+    /**
+     * Sends a request to the selected provider's OpenAI-compatible API. A chat request that is
+     * rejected over a parameter this app sets by default (an output limit above what the model
+     * accepts, the older name of that limit, a temperature the model does not take) is repaired
+     * and sent again, so a model the user can select does not fail until they find the right
+     * number for Settings. Any other rejection is returned to the caller as it is.
+     */
+    async function openAICompatFetch(path, init) {
+      const url = openAICompatUrl(path);
+      let response = await compatHttpFetch(url, init);
+      if (path !== 'chat/completions' || typeof init?.body !== 'string') return response;
+
+      let body = init.body;
+      // Each repair fixes one parameter, and there are three it knows.
+      for (let attempt = 0; attempt < 3 && !response.ok; attempt++) {
+        let repaired = null;
+        try {
+          repaired = repairChatRequestBody(JSON.parse(body), response.status, await response.clone().json());
+        } catch (e) {
+          repaired = null; // the error was not JSON: nothing to go on
+        }
+        if (!repaired) break;
+        body = JSON.stringify(repaired);
+        response = await compatHttpFetch(url, { ...init, body });
+      }
+      return response;
     }
 
     /** Headers for OpenAI-compatible chat (OpenAI key or optional Ollama Bearer). */
@@ -1815,8 +1865,9 @@ import * as THREE from 'three';
       throw new Error('No image data or URL in response');
     }
 
-    async function listImageGenerationModels(apiKey) {
-      const provider = selectedProvider;
+    // `provider` is a parameter so that listing another provider's models never touches the
+    // provider the user chats with.
+    async function listImageGenerationModels(apiKey, provider = selectedProvider) {
       if (!apiKey) return DEFAULT_IMAGE_MODELS;
 
       // Return cached if available
@@ -1921,11 +1972,7 @@ import * as THREE from 'three';
       // Fetch models from each provider in parallel
       const fetchPromises = providers.map(async (provider) => {
         try {
-          // Save and restore selectedProvider to avoid side effects
-          const originalProvider = selectedProvider;
-          selectedProvider = provider.name;
-          const models = await listImageGenerationModels(provider.apiKey);
-          selectedProvider = originalProvider;
+          const models = await listImageGenerationModels(provider.apiKey, provider.name);
 
           return models.map(m => ({
             ...m,
@@ -2094,6 +2141,18 @@ import * as THREE from 'three';
         throw err;
       });
       return chatModelsPromisesByProvider.ollama;
+    }
+
+    const OPENAI_IMAGE_FALLBACK_MODEL = 'gpt-5';
+
+    // The model a request with images goes to. Only a model known to take text alone is swapped
+    // for one that can see, and the user is told. Every other model gets the request as selected:
+    // an allow-list used to decide this, and any model missing from it (gpt-4o, for one) was
+    // silently replaced.
+    function resolveOpenAIImageModel(primaryModel, hasImages) {
+      if (selectedProvider !== 'openai' || !hasImages || !isTextOnlyOpenAIModel(primaryModel)) return primaryModel;
+      showToast(t('settings.messages.imageModelFallback', { model: primaryModel, fallback: OPENAI_IMAGE_FALLBACK_MODEL }), 'warning');
+      return OPENAI_IMAGE_FALLBACK_MODEL;
     }
 
     // Helper to build OpenAI request body with compatibility fixes
@@ -12306,77 +12365,37 @@ CRITICAL RULES:
       return [...andMatches, ...orMatches.map(m => m.comment)];
     }
 
+    // The comment threads the panel shows right now, unsorted. Everything that acts on "the
+    // comments you see" (the list, Select all, the summary, the CSV export) reads them from here.
+    function getVisibleComments() {
+      commentsWithPeopleReplyMatches.clear();
+      const selectedNodeIds = new Set();
+      if (currentCommentsScope === 'selection') {
+        addSelectionNodeAndDescendantIds(selectedNodeIds, lastKnownSelectionItems || []);
+      }
+      return filterVisibleComments(figmaComments, {
+        showResolved: showResolvedComments,
+        scope: currentCommentsScope,
+        pageOfNode: commentNodePageMap,
+        currentPageId: figmaCurrentPageId,
+        selectedNodeIds,
+        matchesPeople: (selectedAuthorsFilter.size > 0 || selectedMentionsFilter.size > 0)
+          ? (comment, threads) => commentMatchesPeopleFilter(comment, threads, true)
+          : null,
+        search: (list, threads) => filterCommentsBySearch(list, commentsSearchQuery, threads),
+        filterBy: commentsFilterBy,
+        currentUserId: figmaCurrentUser?.id,
+        isBookmarked: isPromptCommentBookmarked,
+      });
+    }
+
     // Update only the comments list without touching the toolbar
     function updateCommentsListOnly() {
       const listContainer = document.getElementById('promptCommentsListContainer');
       const countSpan = document.getElementById('commentsCountDisplay');
       if (!listContainer || figmaComments.length === 0) return;
 
-      // Group comments by thread
-      const threads = new Map();
-      const topLevelComments = [];
-
-      figmaComments.forEach(comment => {
-        if (comment.parent_id) {
-          if (!threads.has(comment.parent_id)) {
-            threads.set(comment.parent_id, []);
-          }
-          threads.get(comment.parent_id).push(comment);
-        } else {
-          topLevelComments.push(comment);
-        }
-      });
-
-      // Filter by resolved state
-      let filteredComments = showResolvedComments
-        ? topLevelComments
-        : topLevelComments.filter(c => !c.resolved_at);
-
-      // Filter by scope
-      if (currentCommentsScope === 'page') {
-        filteredComments = filteredComments.filter(c => {
-          const nodeId = c.client_meta?.node_id;
-          if (!nodeId) return false;
-          const pageId = commentNodePageMap.get(nodeId);
-          return !pageId || pageId === figmaCurrentPageId;
-        });
-      } else if (currentCommentsScope === 'selection') {
-        const selectedIds = new Set();
-        addSelectionNodeAndDescendantIds(selectedIds, lastKnownSelectionItems || []);
-        filteredComments = filteredComments.filter(c => {
-          const nodeId = c.client_meta?.node_id;
-          return nodeId && selectedIds.has(nodeId);
-        });
-      }
-
-      // Filter by people (if any selected in either tab)
-      commentsWithPeopleReplyMatches.clear();
-      if (selectedAuthorsFilter.size > 0 || selectedMentionsFilter.size > 0) {
-        filteredComments = filteredComments.filter(c => commentMatchesPeopleFilter(c, threads, true));
-      }
-
-      // Filter by search query (with AND/OR logic and reply search)
-      filteredComments = filterCommentsBySearch(filteredComments, commentsSearchQuery, threads);
-
-      // Filter by custom filter (e.g. pending reply)
-      if (commentsFilterBy === 'pending') {
-        filteredComments = filteredComments.filter(c => {
-          const replies = threads.get(c.id) || [];
-          if (replies.length > 0) {
-            // Sort replies by date to find the last one
-            const sortedReplies = [...replies].sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
-            const lastReply = sortedReplies[sortedReplies.length - 1];
-            return lastReply.user.id !== figmaCurrentUser?.id;
-          } else {
-            // No replies, check if the original comment is from someone else
-            return c.user.id !== figmaCurrentUser?.id;
-          }
-        });
-      }
-
-      if (commentsFilterBy === 'bookmarked') {
-        filteredComments = filteredComments.filter(c => isPromptCommentBookmarked(c.id));
-      }
+      const { visible: filteredComments, threads, topLevelComments } = getVisibleComments();
 
       // Sort comments
       const sortFn = {
@@ -12528,7 +12547,7 @@ CRITICAL RULES:
       }
 
       if (selectAllBtn) {
-        selectAllBtn.textContent = count > 0 ? tu('actions.comments.drawer.deselectAll') : tu('actions.comments.drawer.selectAll');
+        selectAllBtn.textContent = areAllVisibleCommentsSelected() ? tu('actions.comments.drawer.deselectAll') : tu('actions.comments.drawer.selectAll');
       }
 
       if (visibilityBtn && visibilityBtnLabel && visibilityBtnIcon) {
@@ -12809,49 +12828,19 @@ ${commentsList}`;
 
 
     // Select all visible comments
+    // True when every comment in the list is selected, so "Select all" has nothing left to add.
+    // The button's label and its click both go by this, so the label says what the click does.
+    function areAllVisibleCommentsSelected() {
+      const { visible } = getVisibleComments();
+      return visible.length > 0 && visible.every(c => selectedCommentIds.has(c.id));
+    }
+
     function selectAllVisibleComments() {
-      // Get currently visible top-level comments using the same filters
-      const threads = new Map();
-      const topLevelComments = [];
-      figmaComments.forEach(c => {
-        if (c.parent_id) {
-          if (!threads.has(c.parent_id)) threads.set(c.parent_id, []);
-          threads.get(c.parent_id).push(c);
-        } else {
-          topLevelComments.push(c);
-        }
-      });
-
-      let visible = showResolvedComments
-        ? topLevelComments
-        : topLevelComments.filter(c => !c.resolved_at);
-
-      // Filter by scope
-      if (currentCommentsScope === 'page') {
-        visible = visible.filter(c => {
-          const nodeId = c.client_meta?.node_id;
-          if (!nodeId) return false;
-          const pageId = commentNodePageMap.get(nodeId);
-          return !pageId || pageId === figmaCurrentPageId;
-        });
-      } else if (currentCommentsScope === 'selection') {
-        const selectedIds = new Set();
-        addSelectionNodeAndDescendantIds(selectedIds, lastKnownSelectionItems || []);
-        visible = visible.filter(c => {
-          const nodeId = c.client_meta?.node_id;
-          return nodeId && selectedIds.has(nodeId);
-        });
-      }
-
-      if (selectedAuthorsFilter.size > 0 || selectedMentionsFilter.size > 0) {
-        visible = visible.filter(c => commentMatchesPeopleFilter(c, threads, true));
-      }
-      visible = filterCommentsBySearch(visible, commentsSearchQuery, threads);
+      // Exactly the comments in the list, with every filter that is on.
+      const { visible } = getVisibleComments();
 
       // If all visible are already selected, deselect them. Otherwise, select all visible.
-      const allVisibleSelected = visible.length > 0 && visible.every(c => selectedCommentIds.has(c.id));
-
-      if (allVisibleSelected) {
+      if (areAllVisibleCommentsSelected()) {
         visible.forEach(c => selectedCommentIds.delete(c.id));
       } else {
         visible.forEach(c => selectedCommentIds.add(c.id));
@@ -13191,14 +13180,7 @@ Generate a suitable, professional response.
 
     // Get the currently filtered comments (respecting all active filters)
     function getFilteredCommentsForSummarize() {
-      // Build threads map
-      const threads = new Map();
-      figmaComments.forEach(comment => {
-        if (comment.parent_id) {
-          if (!threads.has(comment.parent_id)) threads.set(comment.parent_id, []);
-          threads.get(comment.parent_id).push(comment);
-        }
-      });
+      const { visible, threads } = getVisibleComments();
 
       // If anything is selected, use only those
       if (selectedCommentIds.size > 0) {
@@ -13206,38 +13188,7 @@ Generate a suitable, professional response.
         return { filteredComments, threads };
       }
 
-      const topLevelComments = figmaComments.filter(c => !c.parent_id);
-
-      // Filter by resolved state
-      let filteredComments = showResolvedComments
-        ? topLevelComments
-        : topLevelComments.filter(c => !c.resolved_at);
-
-      // Filter by people (if any selected in either tab)
-      if (selectedAuthorsFilter.size > 0 || selectedMentionsFilter.size > 0) {
-        filteredComments = filteredComments.filter(c => commentMatchesPeopleFilter(c, threads, true));
-      }
-
-      // Filter by search query (with AND/OR logic and reply search)
-      filteredComments = filterCommentsBySearch(filteredComments, commentsSearchQuery, threads);
-
-      if (commentsFilterBy === 'pending') {
-        filteredComments = filteredComments.filter(c => {
-          const replies = threads.get(c.id) || [];
-          if (replies.length > 0) {
-            const sortedReplies = [...replies].sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
-            const lastReply = sortedReplies[sortedReplies.length - 1];
-            return lastReply.user.id !== figmaCurrentUser?.id;
-          }
-          return c.user.id !== figmaCurrentUser?.id;
-        });
-      }
-
-      if (commentsFilterBy === 'bookmarked') {
-        filteredComments = filteredComments.filter(c => isPromptCommentBookmarked(c.id));
-      }
-
-      return { filteredComments, threads };
+      return { filteredComments: visible, threads };
     }
 
     // Download comments as CSV
@@ -13470,6 +13421,13 @@ Generate a suitable, professional response.
       return Array.from(peopleMap.values()).sort((a, b) => a.handle.localeCompare(b.handle));
     }
 
+    // The people whose handle contains what was typed after "@". People are { handle, img_url }.
+    function filterMentionablePeople(people, query) {
+      const wanted = String(query || '').toLowerCase();
+      if (!wanted) return people;
+      return people.filter(person => String(person.handle || '').toLowerCase().includes(wanted));
+    }
+
     // Show mention dropdown
     function showMentionDropdown(textarea, prefix, commentId, query = '') {
       const wrapper = textarea.closest('.comment-reply-input-wrapper');
@@ -13481,9 +13439,7 @@ Generate a suitable, professional response.
 
       // Get mentionable people
       const people = getMentionablePeople();
-      const filtered = query
-        ? people.filter(p => p.toLowerCase().includes(query.toLowerCase()))
-        : people;
+      const filtered = filterMentionablePeople(people, query);
 
       if (filtered.length === 0) {
         mentionDropdownState.visible = false;
@@ -13631,8 +13587,10 @@ Generate a suitable, professional response.
 
       if (event.key === 'Enter' || event.key === 'Tab') {
         event.preventDefault();
-        if (mentionDropdownState.items[mentionDropdownState.selectedIndex]) {
-          selectMention(mentionDropdownState.items[mentionDropdownState.selectedIndex]);
+        // The list holds people; selectMention takes the handle, as a click on a row passes it.
+        const person = mentionDropdownState.items[mentionDropdownState.selectedIndex];
+        if (person && person.handle) {
+          selectMention(person.handle);
         }
         return true;
       }
@@ -14584,12 +14542,12 @@ Requirements:
               </div>
             </div>
             <div class="comment-actions component-browser-row-actions">
-              <button type="button" class="comment-action-btn icon-only" onclick="navigateToComponentInventoryEntry('${escapeHtml(item.id)}')" title="Go to component" ${item.representativeNodeId ? '' : 'disabled'}>
+              <button type="button" class="comment-action-btn icon-only" onclick="navigateToComponentInventoryEntry(${jsStringAttr(item.id)})" title="Go to component" ${item.representativeNodeId ? '' : 'disabled'}>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/>
                 </svg>
               </button>
-              <button type="button" class="comment-action-btn" onclick="selectComponentInventoryEntryNodes('${escapeHtml(item.id)}')" title="Select all uses on canvas" ${(item.instanceNodeIds?.length || 0) > 0 ? '' : 'disabled'}>
+              <button type="button" class="comment-action-btn" onclick="selectComponentInventoryEntryNodes(${jsStringAttr(item.id)})" title="Select all uses on canvas" ${(item.instanceNodeIds?.length || 0) > 0 ? '' : 'disabled'}>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <path d="M3 3l7.07 16.97 2.51-7.66 7.66-2.51L3 3z"/>
                 </svg>
@@ -30211,7 +30169,11 @@ Return as JSON with colors array containing objects with hierarchical names. Use
           brickOffset
         };
 
-        await executeCommands([command]);
+        const execResult = await executeCommands([command]);
+        // Say "created" only when the plugin made the grid.
+        if (!((Number(execResult?.success) || 0) > 0)) {
+          throw new Error(execResult?.error?.message || 'The plugin did not create the grid.');
+        }
 
         const patternName = pattern.charAt(0).toUpperCase() + pattern.slice(1);
         const shapeName = shape.charAt(0).toUpperCase() + shape.slice(1);
@@ -30230,9 +30192,10 @@ Return as JSON with colors array containing objects with hierarchical names. Use
         showToast(`${patternName} grid created`, 'success');
       } catch (err) {
         console.error('Create advanced grid action failed', err);
-        showToast('Failed to create grid.', 'error');
-        addMessage('bot', 'Failed to create grid.');
-        chatHistory.push({ role: 'model', parts: [{ text: 'Failed to create grid.' }] });
+        const failureText = err?.message ? `Failed to create grid: ${err.message}` : 'Failed to create grid.';
+        showToast(failureText, 'error');
+        addMessage('bot', failureText);
+        chatHistory.push({ role: 'model', parts: [{ text: failureText }] });
         await autoSaveAfterResponse();
       } finally {
         endAiRun(runSignal);
@@ -31296,8 +31259,12 @@ Respond ONLY with a JSON object containing the "commands" array. Ensure each nod
       lines.push(`- **Evaluated:** ${ev} text layer(s)`);
       lines.push(`- **Worst ratio:** ${w.toFixed(2)}:1`);
       lines.push(`- **AA failures:** ${aaFail} · **AAA failures:** ${aaaFail}`);
+      const unmeasured = Number(data.undeterminedCount) || 0;
+      if (unmeasured > 0) {
+        lines.push(`- **Not measured:** ${unmeasured} text layer(s) sit on an image, which has no single colour to compare against`);
+      }
       lines.push('');
-      lines.push('Per-layer results (background is inferred from ancestor fills):');
+      lines.push('Per-layer results (colours as drawn: the background is what sits behind the text, with layer opacity applied):');
       lines.push('');
       lines.push('| Layer | Ratio | Text | BG | Size | AA | AAA |');
       lines.push('| --- | --- | --- | --- | --- | --- | --- |');
@@ -31315,7 +31282,7 @@ Respond ONLY with a JSON object containing the "commands" array. Ensure each nod
         lines.push(`| ${name} | ${ratio.toFixed(2)}:1 | \`${th}\` | \`${bh}\` | ${sz} | ${aa} | ${aaa} |`);
       }
       lines.push('');
-      lines.push('_Large text: ≥24px, or ≥~18.67px bold (WCAG). Verify visually on images/gradients._');
+      lines.push('_Large text: ≥24px, or ≥~18.67px bold (WCAG). A gradient is measured by its average colour, so check those by eye._');
       return lines.join('\n');
     }
 
@@ -38514,16 +38481,22 @@ Example structure:
       });
     }
 
-    // Check if user message is asking about comments
-    function isCommentRelatedQuery(message) {
-      const lowerMessage = message.toLowerCase();
-      const commentKeywords = [
-        'comment', 'comments', 'feedback', 'review',
-        'solve the comment', 'fix the comment', 'address the comment',
-        'respond to comment', 'handle comment', 'resolve comment',
-        'what does the comment say', 'comment says', 'commented'
-      ];
-      return commentKeywords.some(keyword => lowerMessage.includes(keyword));
+    // One comment thread, in the shape buildCommentsContext takes. Used by "Solve with AI".
+    function getCommentThread(commentId) {
+      const comment = (figmaComments || []).find(c => c.id === commentId);
+      if (!comment) return [];
+      return [{
+        id: comment.id,
+        author: comment.user?.handle || '',
+        message: comment.message,
+        nodeId: comment.client_meta?.node_id || null,
+        createdAt: comment.created_at,
+        replies: figmaComments.filter(c => c.parent_id === comment.id).map(r => ({
+          author: r.user?.handle || '',
+          message: r.message,
+          createdAt: r.created_at
+        }))
+      }];
     }
 
     window.solveCommentWithAI = solveCommentWithAI;
@@ -39052,6 +39025,26 @@ Example structure:
       }
     }
 
+    // Saves a change to the chat archives: the chats to add or replace, and the ids to remove.
+    // Only the change is sent, never this window's whole list. The plugin can be open in a second
+    // file with a list of its own, and a whole-list save from one window erased the chats the
+    // other had saved. The plugin also applies the limit, dropping the chats used longest ago.
+    let lastArchiveSaveId = 0;
+    function persistChatArchives({ upsert = [], remove = [] }) {
+      lastArchiveSaveId++;
+      parent.postMessage({
+        pluginMessage: {
+          type: 'save-chat-archives',
+          saveId: lastArchiveSaveId,
+          // Large image data is stripped from what is stored
+          upsert: getCleanArchivesForStorage(upsert),
+          remove,
+          limit: MAX_CHAT_ARCHIVES,
+          known: describeKnownArchives(chatArchives)
+        }
+      }, '*');
+    }
+
     async function saveCurrentChat(title = null) {
       // Don't save if no messages
       const userMessages = chatHistory.filter(msg => msg.role === 'user');
@@ -39065,11 +39058,13 @@ Example structure:
       const messagesHtml = sanitizeHtml(clonedMessages.innerHTML);
       const now = Date.now();
 
+      let savedChat = null;
       if (currentChatId) {
         // Update existing chat
         const chatIndex = chatArchives.findIndex(c => c.id === currentChatId);
         if (chatIndex !== -1) {
           const existingChat = chatArchives[chatIndex];
+          savedChat = existingChat;
           // Check if there are actual changes to the chat content
           const hasContentChanges = existingChat.messagesHtml !== messagesHtml ||
             existingChat.chatHistory.length !== chatHistory.length ||
@@ -39095,18 +39090,16 @@ Example structure:
           updatedAt: now
         };
         chatArchives.unshift(newChat);
+        savedChat = newChat;
 
         // Persist as last opened chat
         parent.postMessage({ pluginMessage: { type: 'save-last-chat-id', chatId: currentChatId } }, '*');
-
-        // Limit archives to MAX_CHAT_ARCHIVES
-        if (chatArchives.length > MAX_CHAT_ARCHIVES) {
-          chatArchives = chatArchives.slice(0, MAX_CHAT_ARCHIVES);
-        }
       }
 
-      // Persist to storage (stripping large image data)
-      parent.postMessage({ pluginMessage: { type: 'save-chat-archives', archives: getCleanArchivesForStorage(chatArchives) } }, '*');
+      // Persist this chat. Above MAX_CHAT_ARCHIVES the plugin drops the chats used longest ago
+      // (the list here used to be cut by position, which is creation order, so an old chat that
+      // was used today could be the one removed), and its answer updates the list in this window.
+      if (savedChat) persistChatArchives({ upsert: [savedChat] });
       updateStorageUsage();
 
       // Update sidebar UI
@@ -39335,8 +39328,7 @@ Example structure:
       renderChatHistoryList();
       updateStorageUsage();
 
-      // Persist to storage (stripping large image data)
-      parent.postMessage({ pluginMessage: { type: 'save-chat-archives', archives: getCleanArchivesForStorage(chatArchives) } }, '*');
+      persistChatArchives({ remove: [chatId] });
     }
 
     function deleteAllChatsInGroup(dateKey) {
@@ -39366,8 +39358,7 @@ Example structure:
       renderChatHistoryList();
       updateStorageUsage();
 
-      // Persist to storage (stripping large image data)
-      parent.postMessage({ pluginMessage: { type: 'save-chat-archives', archives: getCleanArchivesForStorage(chatArchives) } }, '*');
+      persistChatArchives({ remove: chatIdsToDelete });
     }
 
     // Update chat title
@@ -39379,7 +39370,7 @@ Example structure:
         chat.updatedAt = Date.now();
 
         // Persist to storage
-        parent.postMessage({ pluginMessage: { type: 'save-chat-archives', archives: getCleanArchivesForStorage(chatArchives) } }, '*');
+        persistChatArchives({ upsert: [chat] });
 
         // Update UI
         renderChatHistoryList();
@@ -40842,10 +40833,30 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
           .replace(/'/g, '&#039;');
       };
 
-      // Store special blocks temporarily to prevent processing inside them
+      // Special blocks are swapped for tokens while the Markdown rules run, and put back at the end.
+      // The tokens carry letters that are new on every call, so text that merely looks like a token
+      // (a message quoting "%%%CODEBLOCK0%%%") is never taken for one. Letters only: an underscore
+      // or a digit run here would be read as Markdown or as the index.
+      const tokenKey = Array.from({ length: 10 }, () => String.fromCharCode(65 + Math.floor(Math.random() * 26))).join('');
+      const token = (kind, index) => `%%%${tokenKey}${kind}${index}%%%`;
+      const restoreTokens = (source, kind, restore) => source.replace(
+        new RegExp(`%%%${tokenKey}${kind}(\\d+)%%%`, 'g'),
+        (match, index) => restore(Number(index))
+      );
+      const codeBlockLine = new RegExp(`^%%%${tokenKey}CODEBLOCK\\d+%%%$`);
+
+      // Bold (**text** or __text__) and italic (*text* or _text_). The marks must hug the text and
+      // sit at the edge of a word, so icon_arrow_left, 2 * 3 * 4, a*b*c and "* list item" are
+      // left as they are.
+      const applyEmphasis = (html) => html
+        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/(?<![\w_])__([^_]+)__(?![\w_])/g, '<strong>$1</strong>')
+        .replace(/(?<![\w*])\*(?![\s*])([^*\n]*?[^\s*])\*(?![\w*])/g, '<em>$1</em>')
+        .replace(/(?<![\w_])_(?![\s_])([^_\n]*?[^\s_])_(?![\w_])/g, '<em>$1</em>');
+
       const codeBlocks = [];
       const placeholders = [];
-      let result = text;
+      let result = String(text ?? '');
 
       // Extract code blocks first (```...```)
       result = result.replace(/```(\w*)\n?([\s\S]*?)```/g, (match, lang, code) => {
@@ -40871,7 +40882,7 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
           `<pre><code class="language-${language}">${highlightedCode}</code></pre>` +
           `</div>`
         );
-        return `%%%CODEBLOCK${index}%%%`;
+        return token('CODEBLOCK', index);
       });
 
       if (normalizeNodeRefs) {
@@ -40885,7 +40896,7 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
         inlineCodes.push(
           `<code class="inline-code-copyable" title="${escapeHtml(t('settings.messages.commands.clickToCopyInlineCode'))}">${escapeHtml(code)}</code>`
         );
-        return `%%%INLINECODE${index}%%%`;
+        return token('INLINECODE', index);
       });
 
       if (normalizeNodeRefs) {
@@ -40900,19 +40911,20 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
         const escapedName = escapeHtml(name);
         const escapedId = escapeHtml(id);
         nodeRefs.push(`<span class="node-pill" data-node-id="${escapedId}" title="Click to focus node in Figma">${escapedName}</span>`);
-        return `%%%NODEREF${index}%%%`;
+        return token('NODEREF', index);
       });
 
       // Extract markdown links [text](url) BEFORE placeholders to prevent breaking them
       const mdLinks = [];
       result = result.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (match, text, url) => {
         const index = mdLinks.length;
-        const escapedText = escapeHtml(text);
+        // The link is put back after the Markdown rules have run, so its text gets them here.
+        const escapedText = applyEmphasis(escapeHtml(text));
         const href = safeLinkUrl(url);
         mdLinks.push(href
           ? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener" class="url-link">${escapedText}</a>`
           : escapedText);
-        return `%%%MDLINK${index}%%%`;
+        return token('MDLINK', index);
       });
 
       // Extract standalone URLs (before placeholders to prevent them from being captured)
@@ -40921,7 +40933,7 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
         const index = standaloneUrls.length;
         const escapedUrl = escapeHtml(url);
         standaloneUrls.push(`${prefix}<a href="${escapedUrl}" target="_blank" rel="noopener" class="url-link">${escapedUrl}</a>`);
-        return `%%%STANDALONEURL${index}%%%`;
+        return token('STANDALONEURL', index);
       });
 
       // Extract judgment badges [OK] [NG]
@@ -40930,7 +40942,7 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
         const index = judgments.length;
         const className = type === 'OK' ? 'judgment-badge ok' : 'judgment-badge ng';
         judgments.push(`<span class="${className}">${type}</span>`);
-        return `%%%JUDGMENT${index}%%%`;
+        return token('JUDGMENT', index);
       });
 
       // Extract placeholders {contents} and [contents] before escaping/markdown
@@ -40942,7 +40954,7 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
         const escapedContent = escapeHtml(content);
         const escapedMatch = escapeHtml(match);
         placeholders.push(`<span class="placeholder-inline" data-type="${type}" data-value="${escapedContent}">${escapedMatch}</span>`);
-        return `%%%PLACEHOLDER${index}%%%`;
+        return token('PLACEHOLDER', index);
       });
 
       // Escape remaining HTML
@@ -40964,12 +40976,6 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
         return `<span class="color-preview-inline"><span class="color-preview-swatch" style="background-color: ${match}" data-color="${match}"></span>${match}</span>`;
       });
 
-      // Restore links and badges (but NOT code blocks/inline code - those must survive markdown transformations)
-      result = result.replace(/%%%NODEREF(\d+)%%%/g, (match, index) => nodeRefs[parseInt(index)]);
-      result = result.replace(/%%%MDLINK(\d+)%%%/g, (match, index) => mdLinks[parseInt(index)]);
-      result = result.replace(/%%%STANDALONEURL(\d+)%%%/g, (match, index) => standaloneUrls[parseInt(index)]);
-      result = result.replace(/%%%JUDGMENT(\d+)%%%/g, (match, index) => judgments[parseInt(index)]);
-
       // Parse headers (must be at start of line)
       result = result.replace(/^#### (.+)$/gm, '<h4>$1</h4>');
       result = result.replace(/^### (.+)$/gm, '<h3>$1</h3>');
@@ -40984,13 +40990,8 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
       // Merge consecutive blockquotes
       result = result.replace(/<\/blockquote>\n<blockquote>/g, '\n');
 
-      // Parse bold (**text** or __text__)
-      result = result.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-      result = result.replace(/__([^_]+)__/g, '<strong>$1</strong>');
-
-      // Parse italic (*text* or _text_) - must not be confused with list items
-      result = result.replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, '<em>$1</em>');
-      result = result.replace(/(?<!_)_([^_\n]+)_(?!_)/g, '<em>$1</em>');
+      // Parse bold and italic
+      result = applyEmphasis(result);
 
       // Parse tables
       const tableLines = result.split('\n');
@@ -41135,7 +41136,7 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
 
       const isBlockElement = (line) => {
         const trimmed = line.trim();
-        return /^<(h[1-4]|ul|ol|li|pre|blockquote|hr|div|\/li|\/div|\/ul|\/ol)/.test(trimmed) || /^%%%CODEBLOCK\d+%%%$/.test(trimmed);
+        return /^<(h[1-4]|ul|ol|li|pre|blockquote|hr|div|\/li|\/div|\/ul|\/ol)/.test(trimmed) || codeBlockLine.test(trimmed);
       };
 
       const flushParagraph = () => {
@@ -41182,18 +41183,20 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
 
       result = finalLines.join('\n');
 
-      // Restore code blocks and inline code AFTER all markdown transformations to prevent mangling
-      result = result.replace(/%%%CODEBLOCK(\d+)%%%/g, (match, index) => codeBlocks[parseInt(index)]);
-      result = result.replace(/%%%INLINECODE(\d+)%%%/g, (match, index) => {
-        let code = inlineCodes[parseInt(index)];
-        code = code.replace(/#([A-Fa-f0-9]{6}|[A-Fa-f0-9]{3})\b/g, (hexMatch) => {
+      // Put the special blocks back AFTER all markdown transformations, so that an underscore in a
+      // link's address or in a layer name is never read as italics. Links and pills go first:
+      // their text can hold inline code, which is put back after them.
+      result = restoreTokens(result, 'NODEREF', (index) => nodeRefs[index]);
+      result = restoreTokens(result, 'MDLINK', (index) => mdLinks[index]);
+      result = restoreTokens(result, 'STANDALONEURL', (index) => standaloneUrls[index]);
+      result = restoreTokens(result, 'JUDGMENT', (index) => judgments[index]);
+      result = restoreTokens(result, 'CODEBLOCK', (index) => codeBlocks[index]);
+      result = restoreTokens(result, 'INLINECODE', (index) => {
+        return inlineCodes[index].replace(/#([A-Fa-f0-9]{6}|[A-Fa-f0-9]{3})\b/g, (hexMatch) => {
           return `<span class="color-preview-swatch" style="background-color: ${hexMatch}" data-color="${hexMatch}"></span>${hexMatch}`;
         });
-        return code;
       });
-
-      // Restore placeholders at the very end to keep them from being mangled by markdown rules
-      result = result.replace(/%%%PLACEHOLDER(\d+)%%%/g, (match, index) => placeholders[parseInt(index)]);
+      result = restoreTokens(result, 'PLACEHOLDER', (index) => placeholders[index]);
 
       return result;
     }
@@ -43189,6 +43192,68 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
     }
 
     /**
+     * A card in the chat that asks one question and waits for the answer. Resolves true for the
+     * primary button and false for the other one; rejects when the run is stopped.
+     * `groups` are { title, lines } lists. With `outcome`, the card stays in the chat afterwards
+     * and shows outcome(answer) in place of the question.
+     */
+    function askInChat({ groups, primaryLabel, secondaryLabel, moreLabel, outcome, signal }) {
+      return new Promise((resolve, reject) => {
+        const card = document.createElement('div');
+        card.className = 'agent-review-card';
+        card.setAttribute('role', 'group');
+        const maxLines = 8;
+        groups.forEach(({ title: titleText, lines }) => {
+          const title = document.createElement('div');
+          title.className = 'agent-review-title';
+          title.textContent = titleText;
+          card.appendChild(title);
+          if (!lines || lines.length === 0) return;
+          const list = document.createElement('ul');
+          const shown = lines.length > maxLines ? [...lines.slice(0, maxLines), moreLabel(lines.length - maxLines)] : lines;
+          shown.forEach((line) => {
+            const li = document.createElement('li');
+            li.textContent = line;
+            list.appendChild(li);
+          });
+          card.appendChild(list);
+        });
+
+        const actions = document.createElement('div');
+        actions.className = 'agent-review-actions';
+        const secondaryBtn = document.createElement('button');
+        secondaryBtn.type = 'button';
+        secondaryBtn.className = 'agent-review-btn';
+        secondaryBtn.textContent = secondaryLabel;
+        const primaryBtn = document.createElement('button');
+        primaryBtn.type = 'button';
+        primaryBtn.className = 'agent-review-btn agent-review-btn--primary';
+        primaryBtn.textContent = primaryLabel;
+        actions.append(secondaryBtn, primaryBtn);
+        card.appendChild(actions);
+
+        const answer = (value) => {
+          signal?.removeEventListener('abort', onAbort);
+          if (outcome) card.textContent = outcome(value);
+          else card.remove();
+          resolve(value);
+        };
+        const onAbort = () => {
+          signal?.removeEventListener('abort', onAbort);
+          card.remove();
+          reject(new DOMException('Stopped by user', 'AbortError'));
+        };
+        signal?.addEventListener('abort', onAbort);
+        secondaryBtn.onclick = () => answer(false);
+        primaryBtn.onclick = () => answer(true);
+
+        chatMessages.appendChild(card);
+        scrollChatToShowElement(card, 64);
+        secondaryBtn.focus();
+      });
+    }
+
+    /**
      * Shows what the agent wants to remove, or change outside the selection, and waits for a yes.
      * Resolves true straight away when there is nothing to confirm.
      */
@@ -43196,58 +43261,53 @@ ${JSON.stringify(lastUsedSelectionData, null, 2)}`;
       const { destructive, outside } = findCommandsToReview(commands, knownNodes);
       if (destructive.length === 0 && outside.length === 0) return Promise.resolve(true);
 
-      return new Promise((resolve, reject) => {
-        const card = document.createElement('div');
-        card.className = 'agent-review-card';
-        card.setAttribute('role', 'group');
-        const addGroup = (titleText, items) => {
-          if (items.length === 0) return;
-          const title = document.createElement('div');
-          title.className = 'agent-review-title';
-          title.textContent = titleText;
-          const list = document.createElement('ul');
-          const maxItems = 8;
-          items.slice(0, maxItems).forEach(({ action, target }) => {
-            const li = document.createElement('li');
-            li.textContent = target ? `${action}: ${target}` : action;
-            list.appendChild(li);
-          });
-          if (items.length > maxItems) {
-            const li = document.createElement('li');
-            li.textContent = t('settings.messages.review.more', { count: items.length - maxItems });
-            list.appendChild(li);
-          }
-          card.append(title, list);
-        };
-        addGroup(t('settings.messages.review.destructive', { count: destructive.length }), destructive);
-        addGroup(t('settings.messages.review.outside', { count: outside.length }), outside);
+      const describe = ({ action, target, note }) => {
+        let label = target;
+        if (note === 'selection') label = t('settings.messages.review.selectedLayers');
+        else if (note === 'outside') label = t('settings.messages.review.outsideLayer', { name: target });
+        return label ? `${action}: ${label}` : action;
+      };
+      const groups = [];
+      if (destructive.length > 0) {
+        groups.push({ title: t('settings.messages.review.destructive', { count: destructive.length }), lines: destructive.map(describe) });
+      }
+      if (outside.length > 0) {
+        groups.push({ title: t('settings.messages.review.outside', { count: outside.length }), lines: outside.map(describe) });
+      }
+      return askInChat({
+        groups,
+        primaryLabel: t('settings.messages.review.run', { count: commands.length }),
+        secondaryLabel: t('settings.messages.review.cancel'),
+        moreLabel: (count) => t('settings.messages.review.more', { count }),
+        signal
+      });
+    }
 
-        const actions = document.createElement('div');
-        actions.className = 'agent-review-actions';
-        const cancelBtn = document.createElement('button');
-        cancelBtn.type = 'button';
-        cancelBtn.className = 'agent-review-btn';
-        cancelBtn.textContent = t('settings.messages.review.cancel');
-        const runBtn = document.createElement('button');
-        runBtn.type = 'button';
-        runBtn.className = 'agent-review-btn agent-review-btn--primary';
-        runBtn.textContent = t('settings.messages.review.run', { count: commands.length });
-        actions.append(cancelBtn, runBtn);
-        card.appendChild(actions);
-
-        const finish = (settle) => {
-          signal?.removeEventListener('abort', onAbort);
-          card.remove();
-          settle();
-        };
-        const onAbort = () => finish(() => reject(new DOMException('Stopped by user', 'AbortError')));
-        signal?.addEventListener('abort', onAbort);
-        cancelBtn.onclick = () => finish(() => resolve(false));
-        runBtn.onclick = () => finish(() => resolve(true));
-
-        chatMessages.appendChild(card);
-        scrollChatToShowElement(card, 64);
-        cancelBtn.focus();
+    /**
+     * Comments are other people's text. Before they are sent along with a typed request, the user
+     * sees who wrote them and how they start, and says yes or no. The card stays in the chat as
+     * the record of what was sent.
+     */
+    function confirmAttachComments(comments, onSelection, signal) {
+      const preview = (comment) => {
+        const text = String(comment.message || '').replace(/\s+/g, ' ').trim();
+        return `${comment.author || '?'}: ${text.length > 90 ? `${text.slice(0, 90)}…` : text}`;
+      };
+      const count = comments.length;
+      return askInChat({
+        groups: [{
+          title: onSelection
+            ? tu('actions.comments.attach.askSelection', { count })
+            : tu('actions.comments.attach.askFile', { count }),
+          lines: comments.map(preview)
+        }],
+        primaryLabel: tu('actions.comments.attach.yes'),
+        secondaryLabel: tu('actions.comments.attach.no'),
+        moreLabel: (more) => tu('actions.comments.attach.more', { count: more }),
+        outcome: (attached) => (attached
+          ? tu('actions.comments.attach.attached', { count })
+          : tu('actions.comments.attach.notAttached')),
+        signal
       });
     }
 
@@ -43550,7 +43610,7 @@ ${JSON.stringify(selectionData, null, 2)}`;
 
       codeTexts.forEach(text => parts.push({ text }));
 
-      chatHistory.push({ role: 'user', parts });
+      recordUserTurn(parts, message);
 
       const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${apiKey}`, {
         method: 'POST',
@@ -43567,9 +43627,7 @@ ${JSON.stringify(selectionData, null, 2)}`;
         throw createAiHttpError(response, await response.json().catch(() => null), 'Gemini API request failed');
       }
 
-      const data = await response.json();
-      const botMessage = data.candidates[0].content.parts[0].text;
-      const finishReason = data.candidates[0].finishReason;
+      const { text: botMessage, finishReason } = readGeminiReply(await response.json());
 
       chatHistory.push({ role: 'model', parts: [{ text: botMessage }] });
       return { text: botMessage, wasTruncated: finishReason === 'MAX_TOKENS' };
@@ -43579,7 +43637,6 @@ ${JSON.stringify(selectionData, null, 2)}`;
     async function sendToOpenAI(message, images, apiKey, signal, systemPrompt = PLUGIN_SYSTEM_PROMPT, codeTexts = []) {
       const hasImages = images && images.length > 0;
       const primaryModel = getOpenAICompatChatModelId();
-      let effectiveModel = primaryModel;
       const modelLower = primaryModel.toLowerCase();
 
       if (selectedProvider === 'openai') {
@@ -43587,26 +43644,15 @@ ${JSON.stringify(selectionData, null, 2)}`;
         if (hasImages && isImageEditModel && codeTexts.length === 0) {
           return await sendToOpenAIImageEdit(message, images, apiKey, signal, primaryModel);
         }
-
-        const visionCapableModels = ['gpt-5', 'gpt-5-mini', 'gpt-4-vision', 'chatgpt-4o'];
-        const nonVisionModels = ['o1', 'gpt-3.5'];
-
-        if (hasImages) {
-          const isVisionCapable = visionCapableModels.some(m => modelLower.includes(m));
-          const isNonVision = nonVisionModels.some(m => modelLower.startsWith(m));
-
-          if (isNonVision || !isVisionCapable) {
-            console.warn(`Model ${primaryModel} may not support vision. Using gpt-5 for image analysis.`);
-            effectiveModel = 'gpt-5';
-          }
-        }
       }
+      const effectiveModel = resolveOpenAIImageModel(primaryModel, hasImages);
 
       // Start with system message
       const messages = [{ role: 'system', content: systemPrompt }];
 
-      // Add chat history
-      messages.push(...chatHistory.map(msg => ({
+      // Record the user's turn, then send the turns before it followed by this one in full.
+      recordUserTurn(createUserHistoryParts(message || 'What can you tell me about these images?', [], codeTexts), message);
+      messages.push(...chatHistory.slice(0, -1).map(msg => ({
         role: msg.role === 'model' ? 'assistant' : msg.role,
         content: msg.parts.map(p => p.text || '').join('')
       })));
@@ -43631,7 +43677,6 @@ ${JSON.stringify(selectionData, null, 2)}`;
       content.push({ type: 'text', text: buildUserTextWithCodeAttachments(message || 'What can you tell me about these images?', codeTexts) });
 
       messages.push({ role: 'user', content });
-      chatHistory.push({ role: 'user', parts: createUserHistoryParts(message || 'What can you tell me about these images?', [], codeTexts) });
 
       const response = await openAICompatFetch('chat/completions', {
         method: 'POST',
@@ -43650,9 +43695,7 @@ ${JSON.stringify(selectionData, null, 2)}`;
         throw createAiHttpError(response, await response.json().catch(() => null), 'OpenAI API request failed');
       }
 
-      const data = await response.json();
-      const botMessage = data.choices[0].message.content;
-      const finishReason = data.choices[0].finish_reason;
+      const { text: botMessage, finishReason } = readOpenAIReply(await response.json());
 
       chatHistory.push({ role: 'model', parts: [{ text: botMessage }] });
       return { text: botMessage, wasTruncated: finishReason === 'length' };
@@ -43682,7 +43725,7 @@ ${JSON.stringify(selectionData, null, 2)}`;
       formData.append('n', '1');
       formData.append('size', '1024x1024');
 
-      chatHistory.push({ role: 'user', parts: [{ text: prompt }] });
+      recordUserTurn([{ text: prompt }], prompt);
 
       const response = await fetch('https://api.openai.com/v1/images/edits', {
         method: 'POST',
@@ -43999,8 +44042,8 @@ ${JSON.stringify(selectionData, null, 2)}`;
       parts.push({ text: message });
       codeTexts.forEach(text => parts.push({ text }));
 
-      // Build contents array with chat history
-      const contents = [...chatHistory, { role: 'user', parts }];
+      // The earlier turns, then this message once
+      const contents = [...getHistoryBeforeCurrentTurn(), { role: 'user', parts }];
 
       const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${apiKey}`, {
         method: 'POST',
@@ -44017,9 +44060,9 @@ ${JSON.stringify(selectionData, null, 2)}`;
         throw createAiHttpError(response, await response.json().catch(() => null), 'Gemini API request failed');
       }
 
-      const data = await response.json();
-      const candidate = data.candidates?.[0];
-      const part = candidate?.content?.parts?.[0];
+      // An image with no text is a valid reply here: image models answer with a picture.
+      const reply = readGeminiReply(await response.json(), { imageIsEnough: true });
+      const part = reply.parts[0];
 
       // Handle image response (for image generation models like Nano Banana Pro)
       if (part?.inlineData?.data && !part?.text) {
@@ -44048,18 +44091,14 @@ ${JSON.stringify(selectionData, null, 2)}`;
         }
       }
 
-      const text = part?.text || '';
-      const finishReason = candidate?.finishReason;
-
       // Return both text and truncation status
-      return { text, wasTruncated: finishReason === 'MAX_TOKENS' };
+      return { text: reply.text, wasTruncated: reply.finishReason === 'MAX_TOKENS' };
     }
 
     // OpenAI / Ollama Agent request (OpenAI-compatible API)
     async function sendToOpenAIAgent(message, systemPrompt, apiKey, signal, imageData = null, codeTexts = []) {
       const hasImages = imageData && (Array.isArray(imageData) ? imageData.length > 0 : true);
       const primaryModel = getOpenAICompatChatModelId();
-      let effectiveModel = primaryModel;
       const modelLower = primaryModel.toLowerCase();
 
       if (selectedProvider === 'openai') {
@@ -44067,27 +44106,15 @@ ${JSON.stringify(selectionData, null, 2)}`;
         if (hasImages && isImageEditModel && codeTexts.length === 0) {
           return await sendToOpenAIImageEditAgent(message, imageData, apiKey, signal, primaryModel);
         }
-
-        const visionCapableModels = ['gpt-5', 'gpt-5-mini', 'gpt-4-vision', 'chatgpt-4o'];
-        const nonVisionModels = ['o1', 'gpt-3.5'];
-
-        if (hasImages) {
-          const isVisionCapable = visionCapableModels.some(m => modelLower.includes(m));
-          const isNonVision = nonVisionModels.some(m => modelLower.startsWith(m));
-
-          if (isNonVision || !isVisionCapable) {
-            console.warn(`Model ${primaryModel} may not support vision. Using gpt-5 for image analysis.`);
-            effectiveModel = 'gpt-5';
-          }
-        }
       }
+      const effectiveModel = resolveOpenAIImageModel(primaryModel, hasImages);
 
       const messages = [
         { role: 'system', content: systemPrompt }
       ];
 
-      // Add chat history
-      messages.push(...chatHistory.map(msg => ({
+      // The earlier turns; this message is added once, below
+      messages.push(...getHistoryBeforeCurrentTurn().map(msg => ({
         role: msg.role === 'model' ? 'assistant' : msg.role,
         content: msg.parts.map(p => p.text || '').join('')
       })));
@@ -44125,9 +44152,7 @@ ${JSON.stringify(selectionData, null, 2)}`;
         throw createAiHttpError(response, await response.json().catch(() => null), 'OpenAI API request failed');
       }
 
-      const data = await response.json();
-      const text = data.choices[0].message.content;
-      const finishReason = data.choices[0].finish_reason;
+      const { text, finishReason } = readOpenAIReply(await response.json());
 
       // Return both text and truncation status
       return { text, wasTruncated: finishReason === 'length' };
@@ -44533,8 +44558,8 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
       parts.push({ text: systemPrompt + '\n\n[User request]\n' + userMessage });
       codeTexts.forEach(text => parts.push({ text }));
 
-      // Build contents array with chat history
-      const contents = [...chatHistory, { role: 'user', parts }];
+      // The earlier turns, then this message once
+      const contents = [...getHistoryBeforeCurrentTurn(), { role: 'user', parts }];
 
       const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${apiKey}`, {
         method: 'POST',
@@ -44550,9 +44575,7 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
         throw createAiHttpError(response, await response.json().catch(() => null), 'Gemini API request failed');
       }
 
-      const data = await response.json();
-      const botMessage = data.candidates[0].content.parts[0].text;
-      const finishReason = data.candidates[0].finishReason;
+      const { text: botMessage, finishReason } = readGeminiReply(await response.json());
 
       return { text: botMessage, wasTruncated: finishReason === 'MAX_TOKENS' };
     }
@@ -44563,30 +44586,14 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
 
       const hasImages = !!imageData;
       const primaryModel = getOpenAICompatChatModelId();
-      let effectiveModel = primaryModel;
-
-      if (selectedProvider === 'openai') {
-        const visionCapableModels = ['gpt-5', 'gpt-5-mini', 'gpt-4-vision', 'chatgpt-4o'];
-        const nonVisionModels = ['o1', 'gpt-3.5'];
-
-        if (hasImages) {
-          const modelLower = primaryModel.toLowerCase();
-          const isVisionCapable = visionCapableModels.some(m => modelLower.includes(m));
-          const isNonVision = nonVisionModels.some(m => modelLower.startsWith(m));
-
-          if (isNonVision || !isVisionCapable) {
-            console.warn(`Model ${primaryModel} may not support vision. Using gpt-5 for image analysis.`);
-            effectiveModel = 'gpt-5';
-          }
-        }
-      }
+      const effectiveModel = resolveOpenAIImageModel(primaryModel, hasImages);
 
       const messages = [
         { role: 'system', content: systemPrompt }
       ];
 
-      // Add chat history
-      messages.push(...chatHistory.map(msg => ({
+      // The earlier turns; this message is added once, below
+      messages.push(...getHistoryBeforeCurrentTurn().map(msg => ({
         role: msg.role === 'model' ? 'assistant' : msg.role,
         content: msg.parts.map(p => p.text || '').join('')
       })));
@@ -44619,9 +44626,7 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
         throw createAiHttpError(response, await response.json().catch(() => null), 'OpenAI API request failed');
       }
 
-      const data = await response.json();
-      const botMessage = data.choices[0].message.content;
-      const finishReason = data.choices[0].finish_reason;
+      const { text: botMessage, finishReason } = readOpenAIReply(await response.json());
 
       return { text: botMessage, wasTruncated: finishReason === 'length' };
     }
@@ -44630,7 +44635,9 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
     // END AUDIT MODE API FUNCTIONS
     // ============================================
 
-    // Parse agent commands from AI response
+    // Parse agent commands from AI response.
+    // The reply is meant to be one JSON object { message, commands }, but models also wrap it in a
+    // code fence or in a sentence of prose, so the JSON is looked for anywhere in the reply.
     function parseAgentCommands(response) {
       // Safety check for undefined/null response
       if (!response || typeof response !== 'string') {
@@ -44657,41 +44664,142 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
         return { message: null, commands: [] };
       };
 
-      try {
-        // Try to extract JSON from markdown code block
-        const jsonMatch = response.match(/```(?:json)?\s*([\s\S]*?)```/);
-        if (jsonMatch) {
-          return normalizeParsed(JSON.parse(jsonMatch[1].trim()));
+      const tryParse = (text) => {
+        try {
+          return { ok: true, value: JSON.parse(text) };
+        } catch (e) {
+          return { ok: false };
         }
+      };
 
-        // Try to parse as raw JSON
-        return normalizeParsed(JSON.parse(response));
-      } catch (e) {
-        // JSON parsing failed - check if this looks like truncated JSON
-        const looksLikeJson = response.includes('"message"') || response.includes('"commands"') ||
-          response.match(/```(?:json)?[\s\S]*$/) || // Unclosed code block
-          response.match(/\{[\s\S]*$/); // Unclosed JSON object
+      // A reply in the agent's format: an object with a message or a command list, or a bare list
+      // of commands. Any other JSON in the reply (an example, a colour token) is not one.
+      const isCommandPayload = (value) => {
+        if (Array.isArray(value)) {
+          return value.length > 0 && value.every(item => item && typeof item === 'object' && typeof item.action === 'string');
+        }
+        return !!value && typeof value === 'object' && (
+          typeof value.message === 'string' ||
+          Array.isArray(value.commands) || Array.isArray(value.command) || Array.isArray(value.actions)
+        );
+      };
 
-        if (looksLikeJson) {
-          // Try to extract just the message from potentially truncated JSON
-          const messageMatch = response.match(/"message"\s*:\s*"((?:[^"\\]|\\.)*)"/);
-          if (messageMatch) {
-            // Found a message, return it without trying to parse commands
-            return {
-              message: messageMatch[1].replace(/\\"/g, '"').replace(/\\n/g, '\n'),
-              commands: []
-            };
+      // The complete {...} and [...] values that stand at the top level of the text and parse as
+      // JSON. Brackets inside JSON strings are skipped. Nothing inside another bracket pair is
+      // looked at, and the search ends at an opening bracket that is never closed: a piece of a
+      // malformed or cut-off reply (one command of a list, with its own "actions" or "message")
+      // must never be taken for the reply itself.
+      const findJsonValues = (text) => {
+        const found = [];
+        for (let start = 0; start < text.length; start++) {
+          if (text[start] !== '{' && text[start] !== '[') continue;
+          let depth = 0;
+          let inString = false;
+          let end = -1;
+          for (let i = start; i < text.length; i++) {
+            const ch = text[i];
+            if (inString) {
+              if (ch === '\\') i++;
+              else if (ch === '"') inString = false;
+            } else if (ch === '"') {
+              inString = true;
+            } else if (ch === '{' || ch === '[') {
+              depth++;
+            } else if (ch === '}' || ch === ']') {
+              depth--;
+              if (depth === 0) {
+                end = i;
+                break;
+              }
+            }
           }
-          // Looks like JSON but couldn't extract message - return friendly error
-          return {
-            message: 'The AI response appears to be incomplete. Please try again with a simpler request.',
-            commands: []
-          };
+          if (end < 0) break;
+          const parsed = tryParse(text.slice(start, end + 1));
+          if (parsed.ok) found.push({ value: parsed.value, start, end: end + 1 });
+          start = end;
         }
+        return found;
+      };
 
-        // Doesn't look like JSON, return as plain text message
-        return { message: response, commands: [] };
+      const whole = tryParse(response.trim());
+      const firstFence = response.match(/```(?:json)?\s*([\s\S]*?)```/);
+      const fenced = firstFence ? tryParse(firstFence[1].trim()) : { ok: false };
+
+      const candidates = [];
+      if (whole.ok) candidates.push({ value: whole.value, start: 0, end: response.length });
+      else candidates.push(...findJsonValues(response));
+      const payloads = candidates.filter(candidate => isCommandPayload(candidate.value));
+      const chosen = payloads.find(candidate => normalizeParsed(candidate.value).commands.length > 0) || payloads[0];
+
+      if (chosen) {
+        const result = normalizeParsed(chosen.value);
+        if (result.message === null) {
+          // The model put its sentence around the JSON instead of in "message".
+          const prose = (response.slice(0, chosen.start) + response.slice(chosen.end))
+            .replace(/```(?:json)?/g, '')
+            .trim();
+          if (prose) result.message = prose;
+        }
+        return result;
       }
+
+      // Valid JSON that is not a command reply (a follow-up question, for one): no message, no
+      // commands, and the caller decides what it is.
+      if (whole.ok) return normalizeParsed(whole.value);
+      if (fenced.ok) return normalizeParsed(fenced.value);
+
+      // What is left is a reply that cannot be read (cut off, or not valid JSON) or plain text.
+      // It counts as unreadable only when it is in the agent's format: text that merely contains
+      // a brace ("use the {name} field") is text.
+      const trimmed = response.trim();
+      const startsLikeJson = /^(?:```(?:json)?\s*)?[[{]/.test(trimmed);
+      const hasCommandList = /"(?:commands|command|actions)"\s*:/.test(response);
+      if (hasCommandList || (startsLikeJson && /"message"\s*:/.test(response))) {
+        const messageMatch = response.match(/"message"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+        const said = messageMatch ? messageMatch[1].replace(/\\"/g, '"').replace(/\\n/g, '\n') : '';
+        // The commands did not arrive in a readable form, so none are run, and the reply must
+        // not read as if the work was done.
+        return {
+          message: [said, t('settings.messages.commands.incompleteReply')].filter(Boolean).join('\n\n'),
+          commands: []
+        };
+      }
+
+      // Doesn't look like JSON, return as plain text message
+      return { message: response, commands: [] };
+    }
+
+    /**
+     * The promise for a request that the plugin answers through a shared "pending" slot.
+     * `register(resolve, reject)` puts the two functions in the slot and sends the request;
+     * `isPending(resolve)` says whether the slot still holds this request; `release()` empties it.
+     *
+     * The timer belongs to this request alone: it is cleared when the request settles, and when
+     * it fires it gives up on its own request only. Each of these timers used to run on after
+     * its request was answered and then empty whatever the slot held, so a request made within
+     * the timeout of an earlier one lost its resolver and never finished.
+     */
+    function requestFromPlugin({ register, isPending, release, timeoutMs, timeoutMessage, onTimeout }) {
+      return new Promise((resolve, reject) => {
+        let timer = null;
+        const ownResolve = (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        };
+        const ownReject = (error) => {
+          clearTimeout(timer);
+          reject(error);
+        };
+        register(ownResolve, ownReject);
+        timer = setTimeout(() => {
+          // Still unanswered. The slot is emptied only if a later request has not taken it over.
+          if (isPending(ownResolve)) {
+            release();
+            if (onTimeout) onTimeout();
+          }
+          reject(new Error(timeoutMessage));
+        }, timeoutMs);
+      });
     }
 
     // Execute commands via plugin
@@ -44795,30 +44903,31 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
       // If there are regular commands, execute them first to build the layout
       let commandsExecutionResult = null;
       if (regularCommands.length > 0) {
-        commandsExecutionResult = await new Promise((resolve, reject) => {
-          const slotResolve = resolve;
-          pendingCommandsResolve = slotResolve;
-          parent.postMessage({
-            pluginMessage: {
-              type: 'execute-commands',
-              commands: regularCommands,
-              // Direct UI Creation / UI Section Outline produce self-contained designs,
-              // so always clear the persistent node map to avoid collisions with previous runs.
-              metadata: { ...metadata, sessionStart: isFirstTurnInChat || !!(metadata && (metadata.uiOutline || metadata.freshDesign)) }
-            }
-          }, '*');
-          isFirstTurnInChat = false; // Next turns in same session won't clear state
-
+        commandsExecutionResult = await requestFromPlugin({
+          register(resolve) {
+            pendingCommandsResolve = resolve;
+            parent.postMessage({
+              pluginMessage: {
+                type: 'execute-commands',
+                commands: regularCommands,
+                // Direct UI Creation / UI Section Outline produce self-contained designs,
+                // so always clear the persistent node map to avoid collisions with previous runs.
+                metadata: { ...metadata, sessionStart: isFirstTurnInChat || !!(metadata && (metadata.uiOutline || metadata.freshDesign)) }
+              }
+            }, '*');
+            isFirstTurnInChat = false; // Next turns in same session won't clear state
+          },
+          isPending: (resolve) => pendingCommandsResolve === resolve,
+          release() {
+            pendingCommandsResolve = null;
+          },
           // Scale timeout based on command count: 60s base + 2s per command, max 5 minutes
-          const timeoutMs = Math.min(60000 + regularCommands.length * 2000, 300000);
-          setTimeout(() => {
-            if (pendingCommandsResolve === slotResolve) {
-              pendingCommandsResolve = null;
-              // Tell the plugin to stop processing remaining commands
-              parent.postMessage({ pluginMessage: { type: 'cancel-execution' } }, '*');
-              reject(new Error('Timeout executing commands'));
-            }
-          }, timeoutMs);
+          timeoutMs: Math.min(60000 + regularCommands.length * 2000, 300000),
+          timeoutMessage: 'Timeout executing commands',
+          onTimeout() {
+            // Tell the plugin to stop processing remaining commands
+            parent.postMessage({ pluginMessage: { type: 'cancel-execution' } }, '*');
+          }
         });
       }
 
@@ -45462,21 +45571,20 @@ IMPORTANT: You MUST also translate the format titles (Judgment, Evidence, Ration
      * during intent analysis without affecting which nodes get modified.
      */
     function captureContextLock() {
-      return new Promise((resolve, reject) => {
-        pendingContextLockResolve = resolve;
-
-        // Request minimal metadata from plugin
-        parent.postMessage({
-          pluginMessage: { type: 'get-context-lock' }
-        }, '*');
-
-        // Timeout after 5 seconds
-        setTimeout(() => {
-          if (pendingContextLockResolve) {
-            pendingContextLockResolve = null;
-            reject(new Error('Context lock timeout'));
-          }
-        }, 5000);
+      return requestFromPlugin({
+        register(resolve) {
+          pendingContextLockResolve = resolve;
+          // Request minimal metadata from plugin
+          parent.postMessage({
+            pluginMessage: { type: 'get-context-lock' }
+          }, '*');
+        },
+        isPending: (resolve) => pendingContextLockResolve === resolve,
+        release() {
+          pendingContextLockResolve = null;
+        },
+        timeoutMs: 5000,
+        timeoutMessage: 'Context lock timeout'
       });
     }
 
@@ -45702,27 +45810,24 @@ User's message: "${userMessage.replace(/"/g, '\\"').replace(/\n/g, '\\n')}"`;
      * Request selection data for specific locked node IDs
      */
     function requestSelectionDataWithLockedNodes(nodeIds, allowEmpty, includeTokens, contextMode) {
-      return new Promise((resolve, reject) => {
-        pendingSelectionDataResolve = resolve;
-        pendingSelectionDataReject = reject;
-
-        parent.postMessage({
-          pluginMessage: {
-            type: 'get-selection-data-by-ids',
-            nodeIds: nodeIds,
-            allowEmpty,
-            includeTokens,
-            contextMode
-          }
-        }, '*');
-
-        setTimeout(() => {
-          if (pendingSelectionDataResolve) {
-            pendingSelectionDataResolve = null;
-            pendingSelectionDataReject = null;
-            reject(new Error('Timeout getting selection data for locked nodes'));
-          }
-        }, 15000);
+      return requestFromPlugin({
+        register(resolve, reject) {
+          pendingSelectionDataResolve = resolve;
+          pendingSelectionDataReject = reject;
+          parent.postMessage({
+            pluginMessage: {
+              type: 'get-selection-data-by-ids',
+              nodeIds: nodeIds,
+              allowEmpty,
+              includeTokens,
+              contextMode
+            }
+          }, '*');
+        },
+        isPending: (resolve) => pendingSelectionDataResolve === resolve,
+        release: releasePendingSelectionData,
+        timeoutMs: 15000,
+        timeoutMessage: 'Timeout getting selection data for locked nodes'
       });
     }
 
@@ -45909,64 +46014,67 @@ User's message: "${userMessage.replace(/"/g, '\\"').replace(/\n/g, '\\n')}"`;
       }
     }
 
-    function requestSelectionData(allowEmpty = false, includeTokens = false, contextMode = ContextMode.SMART) {
-      return new Promise((resolve, reject) => {
-        pendingSelectionDataResolve = resolve;
-        pendingSelectionDataReject = reject;
-        parent.postMessage({ pluginMessage: { type: 'get-selection-data', allowEmpty, includeTokens, contextMode } }, '*');
+    function releasePendingSelectionData() {
+      pendingSelectionDataResolve = null;
+      pendingSelectionDataReject = null;
+    }
 
-        // Timeout after 15 seconds
-        setTimeout(() => {
-          if (pendingSelectionDataResolve) {
-            pendingSelectionDataResolve = null;
-            pendingSelectionDataReject = null;
-            reject(new Error('Timeout getting selection data. This can happen with very large files or slow library imports.'));
-          }
-        }, 15000);
+    function requestSelectionData(allowEmpty = false, includeTokens = false, contextMode = ContextMode.SMART) {
+      return requestFromPlugin({
+        register(resolve, reject) {
+          pendingSelectionDataResolve = resolve;
+          pendingSelectionDataReject = reject;
+          parent.postMessage({ pluginMessage: { type: 'get-selection-data', allowEmpty, includeTokens, contextMode } }, '*');
+        },
+        isPending: (resolve) => pendingSelectionDataResolve === resolve,
+        release: releasePendingSelectionData,
+        timeoutMs: 15000,
+        timeoutMessage: 'Timeout getting selection data. This can happen with very large files or slow library imports.'
       });
     }
 
     async function requestSelectionAsImage() {
-      return new Promise((resolve, reject) => {
-        pendingSelectionImageResolve = resolve;
-        pendingSelectionImageReject = reject;
-        // Prepare comment marker if we are solving a specific comment
-        let commentMarker = null;
-        if (window.solvingCommentId) {
-          const comment = figmaComments.find(c => c.id === window.solvingCommentId);
-          if (comment && comment.client_meta) {
-            const cm = comment.client_meta;
-            commentMarker = {
-              nodeId: cm.node_id || null,
-              // node_offset is {x, y} relative to the node's top-left
-              nodeOffset: cm.node_offset || null,
-              // Figma API puts region dimensions directly on client_meta
-              regionWidth: cm.region_width || 0,
-              regionHeight: cm.region_height || 0,
-              // Absolute canvas coordinates (for canvas-level comments)
-              x: cm.x,
-              y: cm.y
-            };
+      return requestFromPlugin({
+        isPending: (resolve) => pendingSelectionImageResolve === resolve,
+        release() {
+          pendingSelectionImageResolve = null;
+          pendingSelectionImageReject = null;
+        },
+        // 30 seconds: a large selection takes a while to render
+        timeoutMs: 30000,
+        timeoutMessage: 'Timeout capturing selection image. Selection may be too complex.',
+        register(resolve, reject) {
+          pendingSelectionImageResolve = resolve;
+          pendingSelectionImageReject = reject;
+          // Prepare comment marker if we are solving a specific comment
+          let commentMarker = null;
+          if (window.solvingCommentId) {
+            const comment = figmaComments.find(c => c.id === window.solvingCommentId);
+            if (comment && comment.client_meta) {
+              const cm = comment.client_meta;
+              commentMarker = {
+                nodeId: cm.node_id || null,
+                // node_offset is {x, y} relative to the node's top-left
+                nodeOffset: cm.node_offset || null,
+                // Figma API puts region dimensions directly on client_meta
+                regionWidth: cm.region_width || 0,
+                regionHeight: cm.region_height || 0,
+                // Absolute canvas coordinates (for canvas-level comments)
+                x: cm.x,
+                y: cm.y
+              };
+            }
           }
+
+          parent.postMessage({
+            pluginMessage: {
+              type: 'get-figma-images',
+              mode: 'whole',
+              fieldKey: 'selection-fallback',
+              commentMarker: commentMarker
+            }
+          }, '*');
         }
-
-        parent.postMessage({
-          pluginMessage: {
-            type: 'get-figma-images',
-            mode: 'whole',
-            fieldKey: 'selection-fallback',
-            commentMarker: commentMarker
-          }
-        }, '*');
-
-        // Timeout after 30 seconds (increased for large selections)
-        setTimeout(() => {
-          if (pendingSelectionImageResolve) {
-            pendingSelectionImageResolve = null;
-            pendingSelectionImageReject = null;
-            reject(new Error('Timeout capturing selection image. Selection may be too complex.'));
-          }
-        }, 30000);
       });
     }
 
@@ -46396,7 +46504,8 @@ Selection data now includes "fillsDetailed" array with gradient info including t
 
 === TEXT ===
 - setRangeHyperlink: { "action": "setRangeHyperlink", "nodeId": "xxx", "start": 0, "end": 9999, "linkType": "URL", "url": "https://example.com" }
-  - If user mentions specific link text, find the substring in the node’s characters and set start/end to that range. If not found, apply to the entire text.
+  - To link specific words, pass "textSubstring": "the words" in place of start/end. If the words are not in the layer's text the command fails: tell the user, do not link the whole text instead.
+  - "url" can be a web address, "mailto:name@example.com" or "tel:+123456". To link to another layer, use "linkType": "NODE" with "targetNodeId".
 - setRangeListOptions: { "action": "setRangeListOptions", "nodeId": "xxx", "start": 0, "end": 9999, "listType": "UNORDERED/ORDERED" }
 - setRangeFills: { "action": "setRangeFills", "nodeId": "xxx", "start": 0, "end": 9999, "color": "#FF0000" }
 - setSimpleText: { "action": "setSimpleText", "nodeId": "xxx", "text": "New Text" } (FAST version for bulk/simple updates; resets style to full node style; searches children recursively to find the first visible text node)
@@ -47269,8 +47378,7 @@ Based on the user's instruction, generate the appropriate commands to modify the
               const error = await response.json();
               throw new Error(error.error?.message || 'Gemini API request failed');
             }
-            const data = await response.json();
-            improvedText = data.candidates[0].content.parts[0].text.trim();
+            improvedText = readGeminiReply(await response.json()).text.trim();
             break;
           }
           case 'openai':
@@ -47287,8 +47395,7 @@ Based on the user's instruction, generate the appropriate commands to modify the
               const error = await response.json();
               throw new Error(error.error?.message || 'OpenAI API request failed');
             }
-            const data = await response.json();
-            improvedText = data.choices[0].message.content.trim();
+            improvedText = readOpenAIReply(await response.json()).text.trim();
             break;
           }
           default:
@@ -47547,13 +47654,16 @@ Based on the user's instruction, generate the appropriate commands to modify the
           }
 
           // ============================================
-          // Load comments if needed
+          // Load comments if the user asked for them
           // ============================================
-          let commentsContext = '';
-          if (isCommentRelatedQuery(finalMessage)) {
+          // Comments are other people's text. They are sent only when the user pressed
+          // "Solve with AI" on a comment, or mentions comments and then says yes on a card.
+          const solvingCommentId = window.solvingCommentId || null;
+          const wantsComments = !!solvingCommentId || mentionsFigmaComments(finalMessage);
+          let commentsLoaded = false;
+          if (wantsComments) {
             updateThinkingIndicator(tu('actions.comments.loading'));
-            await ensureCommentsLoaded();
-            // We'll calculate the actual context string later when we have selectionData
+            commentsLoaded = await ensureCommentsLoaded();
           }
 
           // ============================================
@@ -47646,47 +47756,20 @@ Based on the user's instruction, generate the appropriate commands to modify the
             promptForMessage += "\n\n(Note: Selection was too large for full metadata. I'm using a snapshot and a lightweight node index instead, so you can still refer to elements by name.)";
           }
 
-          // Populate comments context if query is related
-          if (isCommentRelatedQuery(finalMessage)) {
-            const commentsLoaded = figmaComments.length > 0;
-
-            if (commentsLoaded && selectionData && selectionData.length > 0) {
-              // Get node IDs from selection - include descendants for broader coverage
-              // flattenedData contains all nodes in the subtree
-              const searchNodes = (flattenedData && flattenedData.length > 0) ? flattenedData : selectionData;
-              const nodeIds = searchNodes.map(node => node.id).filter(Boolean);
-              const relevantComments = getCommentsForNodes(nodeIds);
-
-              if (relevantComments.length > 0) {
-                commentsContext = buildCommentsContext(relevantComments);
-                showToast(`Found ${relevantComments.length} comment(s) on selected elements`, 'info');
-              } else {
-                // Try to get all unresolved comments if no specific ones found
-                const allComments = getCommentsForContext();
-                if (allComments && allComments.length > 0) {
-                  commentsContext = buildCommentsContext(allComments);
-                  showToast(`No comments on selection, showing ${allComments.length} file comment(s)`, 'info');
-                } else {
-                  showToast('No comments found in this file', 'info');
-                }
-              }
-            } else if (commentsLoaded) {
-              // No selection, show all comments
-              const allComments = getCommentsForContext();
-              if (allComments && allComments.length > 0) {
-                commentsContext = buildCommentsContext(allComments);
-                showToast(`Found ${allComments.length} comment(s) in file`, 'info');
-              } else {
-                showToast('No unresolved comments found', 'info');
-              }
-            } else {
-              showToast('Configure Figma API token in Settings to access comments', 'info');
-            }
-          }
-
-          // Append comments context to prompt if available
-          if (commentsContext) {
-            promptForMessage += commentsContext;
+          // Which comments this request could carry. Nothing is attached yet.
+          let commentCandidates = [];
+          let commentsAreOnSelection = false;
+          if (wantsComments && !commentsLoaded) {
+            showToast('Configure Figma API token in Settings to access comments', 'info');
+          } else if (solvingCommentId) {
+            commentCandidates = getCommentThread(solvingCommentId);
+          } else if (wantsComments) {
+            // Comments on the selection (flattenedData holds every layer in it), else the whole file's.
+            const searchNodes = (flattenedData && flattenedData.length > 0) ? flattenedData : (selectionData || []);
+            const onSelection = getCommentsForNodes(searchNodes.map(node => node.id).filter(Boolean));
+            commentsAreOnSelection = onSelection.length > 0;
+            commentCandidates = commentsAreOnSelection ? onSelection : (getCommentsForContext() || []);
+            if (commentCandidates.length === 0) showToast('No unresolved comments found', 'info');
           }
 
           // Reset the specific comment solving flag after prompt is assembled
@@ -47718,6 +47801,15 @@ Based on the user's instruction, generate the appropriate commands to modify the
 
           const userParts = createUserHistoryParts(finalMessage, imageMetadata, codeTextsToSend);
           chatHistory.push({ role: 'user', parts: userParts });
+
+          // The user's message is on screen now, so the question lands under it. A comment
+          // opened with "Solve with AI" was already chosen by the user and needs no second yes.
+          if (commentCandidates.length > 0) {
+            const attach = solvingCommentId
+              ? true
+              : await confirmAttachComments(commentCandidates, commentsAreOnSelection, signal);
+            if (attach) promptForMessage += buildCommentsContext(commentCandidates);
+          }
 
           // ============================================
           // Step 3: Execute with locked, minimal context
@@ -50107,6 +50199,16 @@ Based on the user's instruction, generate the appropriate commands to modify the
           break;
 
         case 'chat-archives-saved':
+          // The answer to this window's latest save lists what is stored now. Chats another
+          // window saved are added here, and chats that are gone from storage are dropped. An
+          // answer to an earlier save is skipped: a later change of this window is still on its way.
+          if (msg.saveId === lastArchiveSaveId && Array.isArray(msg.ids)) {
+            const synced = reconcileChatArchives(chatArchives, { ids: msg.ids, archives: msg.archives || [] }, currentChatId);
+            if (synced.changed) {
+              chatArchives = synced.archives;
+              renderChatHistoryList();
+            }
+          }
           if (msg.size !== undefined) {
             updateStorageUsage(msg.size);
           } else {
@@ -50296,12 +50398,17 @@ Based on the user's instruction, generate the appropriate commands to modify the
           const skipped = Number(msg.skipped) || 0;
           const failed = Number(msg.failed) || 0;
           const total = Number(msg.total) || (updated + skipped + failed);
+          // A layer whose font is not installed is left exactly as it was.
+          const missingFonts = Number(msg.missingFonts) || 0;
+          const fontNote = missingFonts > 0
+            ? ` ${missingFonts === 1 ? 'One layer uses' : `${missingFonts} layers use`} a font that is not available, and ${missingFonts === 1 ? 'was' : 'were'} left unchanged.`
+            : '';
           if (updated > 0 && failed === 0) {
             showToast(`Verticalized ${updated}/${total} text layer${updated === 1 ? '' : 's'}.`, 'success');
           } else if (updated > 0 && failed > 0) {
-            showToast(`Verticalized ${updated}/${total} text layers, ${failed} failed.`, 'warning');
+            showToast(`Verticalized ${updated}/${total} text layers, ${failed} failed.${fontNote}`, 'warning');
           } else if (failed > 0) {
-            showToast(`Failed to verticalize ${failed}/${total} text layer${failed === 1 ? '' : 's'}.`, 'error');
+            showToast(`Failed to verticalize ${failed}/${total} text layer${failed === 1 ? '' : 's'}.${fontNote}`, 'error');
           } else {
             showToast(`No text layers needed changes${total ? ` out of ${total}` : ''}.`, 'info');
           }
